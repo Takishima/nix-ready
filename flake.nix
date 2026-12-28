@@ -84,6 +84,7 @@
             touch $out
           '';
         }
+        // pkgs.callPackages ./nix/tests { inherit package; }
       );
     };
 }

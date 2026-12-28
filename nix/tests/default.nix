@@ -1,0 +1,49 @@
+# NixOS VM tests. Every other `*.nix` file here becomes the check `vm-<name>`.
+{
+  lib,
+  stdenv,
+  testers,
+  package,
+}:
+let
+  run =
+    file:
+    testers.runNixOSTest {
+      imports = [ file ];
+
+      # CI has KVM for x86_64-linux only. Elsewhere a test asks for neither
+      # feature, so that a builder takes it, and QEMU runs the VM in software.
+      requiredFeatures = lib.mkIf (!stdenv.hostPlatform.isx86_64) {
+        kvm = false;
+        nixos-test = false;
+      };
+
+      defaults = {
+        environment.systemPackages = [ package ];
+
+        # The test script runs as root, which would use the store directly.
+        environment.variables.NIX_REMOTE = "daemon";
+
+        # A build in the Nix sandbox has no network. A run of the driver is
+        # outside the sandbox, and this cuts the VM off there too.
+        virtualisation.restrictNetwork = true;
+
+        # With no network, the default cache would only fail slowly.
+        nix.settings.substituters = lib.mkForce [ ];
+      };
+
+      _module.args = {
+        inherit package;
+        jobs = ./harness/jobs.nix;
+        # A binary cache inside the VM, empty until a test uploads to it.
+        cache = "file:///var/lib/binary-cache";
+      };
+    };
+
+  tests = lib.filterAttrs (
+    file: type: type == "regular" && lib.hasSuffix ".nix" file && file != "default.nix"
+  ) (builtins.readDir ./.);
+in
+lib.mapAttrs' (
+  file: _: lib.nameValuePair "vm-${lib.removeSuffix ".nix" file}" (run (./. + "/${file}"))
+) tests

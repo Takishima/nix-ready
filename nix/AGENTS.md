@@ -5,6 +5,7 @@ Nix code for `nix-ready`, except `flake.nix`, which stays at the repository root
 | File | What it is |
 |---|---|
 | `package.nix` | The package, built with `buildGoModule` |
+| `tests/` | The NixOS VM tests and their harness. Has its own `AGENTS.md` |
 
 ## List every file the package is built from
 
@@ -29,7 +30,7 @@ Check nixpkgs `lib` and its builders first.
 |---|---|
 | `"${pkg}/bin/foo"` or a lookup in `PATH` | `lib.getExe pkg` |
 | `writeScript` or `runCommand` for a script | [`writeShellApplication`](https://nixos.org/manual/nixpkgs/stable/#trivial-builder-writeShellApplication), which runs shellcheck |
-| `import` with arguments passed by hand | `callPackage` |
+| `import` with arguments passed by hand | `callPackage`, or [`callPackages`](https://nixos.org/manual/nixpkgs/unstable/#function-library-lib.customisation.callPackagesWith) for a file that returns a set of derivations |
 | `rec { }` | `finalAttrs`, so the value can still be overridden |
 
 ## Fail loudly
