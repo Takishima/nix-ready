@@ -1,0 +1,137 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+language: en-US
+tone_instructions: "Write as a skeptical maintainer. Open each comment with the failure or the cost, then the smallest fix. No praise, no hedging, no summary of the diff."
+
+reviews:
+  profile: chill
+  in_progress_fortune: false
+  suggested_labels: false
+  suggested_reviewers: false
+
+  auto_review:
+    # Stacked pull requests have another branch as base.
+    base_branches:
+      - ".*"
+    # Later pushes: comment "@coderabbitai review". Under 10 stars the first review may need it too.
+    auto_incremental_review: false
+    ignore_usernames:
+      - "dependabot[bot]"
+
+  path_filters:
+    - "!flake.lock"
+    - "!go.sum"
+
+  path_instructions:
+    - path: "**/*"
+      instructions: |
+        Try to break the change. Find the input, the state or the later edit that makes it fail or makes it costly to maintain, and point to the line.
+        For every finding, state that failure or cost first. Then give the smallest fix.
+
+        Limits:
+        - Raise only what should change before merge. Leave formatting and style to the linters.
+        - Do not ask for a feature, flag, setting, abstraction or layer that the pull request's goal does not need. Each pull request is one small piece of a plan, and later pieces are not missing work. If something looks missing, ask one question.
+        - Prefer the finding that removes code. If less code or fewer types give the same result, show how.
+        - Rules in AGENTS.md are binding. Name the rule you apply.
+        - If you cannot name a failure or a cost, do not post the comment.
+
+    - path: "**/*.go"
+      instructions: |
+        This list is for non-test files.
+
+        Separation of concerns. Flag:
+        - Decision logic that cannot be unit-tested without a server, a store or a child process, because it sits in the same function as the I/O.
+        - Package-level state that changes at run time, or an init() that does work.
+        - A lower-level package that imports a higher-level one: a parser that imports the HTTP client, a client that imports a command.
+
+        Over-engineering. Flag, and show the simpler form:
+        - An interface with one implementation that no test replaces with a fake.
+        - A type parameter, functional option or registry with a single caller.
+        - A type or package that only forwards calls.
+        - A flag, environment variable or setting that the goal in the pull request description does not need.
+        - A code path that nothing in this pull request calls or tests.
+
+        Long-term cost. Flag:
+        - A format the tool writes and reads back that has no version, or a reader that accepts a version it does not know.
+        - A reader of another program's output that fails on a field it does not know.
+        - A file other programs read that is written in place, not written beside it and renamed.
+        - A number or string a user may need to change (timeout, retry count, interval, parallel limit, URL, path) written inline. It belongs in one named constant. It becomes a setting only when a caller in this pull request needs to change it.
+        - A default or behaviour tied to one user, organisation, cache host or machine layout, outside the package written for that vendor.
+        - An error returned without saying which path, cache or step failed, or a failure such as a timeout reported as "not found".
+
+        Scale and cancellation. Flag:
+        - A step whose cost grows with the whole input when it could grow with what is new or missing.
+        - Work repeated on every poll or for every item when the result can be remembered.
+        - Goroutines or retries whose count grows with the input and has no limit.
+        - An HTTP request without a timeout or deadline, a response body left open, or a body of unknown size read whole into memory.
+        - A retry without a growing delay and a cap.
+        - A goroutine that nothing waits for and nothing can stop.
+        - context.Background() outside main and tests, exec.Command where exec.CommandContext fits, or a CommandContext without WaitDelay.
+        - A metric label whose values grow with the input.
+
+    - path: "**/*_test.go"
+      instructions: |
+        A test must fail without the change it covers. Flag:
+        - A test that only checks for no error, or that repeats the implementation's logic to compute the expected value.
+        - A sleep that waits for something to happen, a connection to a host other than loopback, or a dependence on map order.
+        - State shared between tests.
+        Do not ask for tests of trivial code, or for more cases without naming the bug they would catch.
+
+    - path: "**/*.nix"
+      instructions: |
+        Flag:
+        - A new flake input where nixpkgs already has the package.
+        - A module option without a type or a description, one the module never reads, or one that holds a secret instead of a path to a file.
+        - The same list of systems, versions or paths written in two places.
+
+    - path: ".github/**"
+      instructions: |
+        Flag:
+        - An action not pinned by commit SHA.
+        - A workflow with no `permissions` block, at the top or on each job.
+        - A secret that code from a pull request can read, for example through `pull_request_target`.
+
+    - path: "**/*.md"
+      instructions: |
+        Flag a claim about what Nix, a cache or another tool does that has no link to its source or documentation.
+        Flag text that repeats `--help` or the code. Skip grammar and style.
+
+  pre_merge_checks:
+    description:
+      mode: "off"
+    issue_assessment:
+      mode: "off"
+    title:
+      mode: warning
+      requirements: "A Conventional Commits header: `type: summary` or `type(scope): summary`, with an optional `!` before the colon. Short and imperative."
+    custom_checks:
+      - name: Tests with code
+        mode: warning
+        instructions: |
+          Pass if the pull request changes no non-test `.go` file and no NixOS module.
+          Fail if a function it adds or changes in behaviour, other than `main`, is covered by no test that it adds or changes.
+          Fail if it adds or changes no NixOS VM test, and it changes a NixOS module or the behaviour of a command or service that runs Nix or reads a real cache. A new command or service counts as a change.
+          Otherwise pass.
+      - name: New dependency
+        mode: warning
+        instructions: |
+          An addition is: a direct requirement in `go.mod` (a new `require` line without `// indirect`, or one that loses `// indirect`), a `replace` line in `go.mod`, or an input in `flake.nix`.
+          Pass if the pull request makes no addition.
+          Otherwise fail, unless the pull request description names each addition and says why the standard library, nixpkgs or an existing dependency is not enough.
+      - name: Interface change
+        mode: warning
+        instructions: |
+          The interface is: command names, flags, environment variables, exit codes, JSON output fields and their values, files written for other programs to read, and NixOS module options.
+          Pass if the diff leaves the interface unchanged.
+          Fail if the diff adds, removes, renames or changes a default in the interface and the pull request description does not list each change.
+          Otherwise pass.
+
+  # The bot advises. It does not push commits.
+  finishing_touches:
+    unit_tests:
+      enabled: false
+    autofix:
+      enabled: false
+    fix_ci:
+      enabled: false
+    resolve_merge_conflict:
+      enabled: false
