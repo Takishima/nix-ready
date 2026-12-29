@@ -25,16 +25,20 @@ The work follows a plan that is cut into small pieces.
 
 No feature, flag, setting, abstraction or layer that the piece's goal does not need, and nothing "just in case". Every extra line is one more thing a reviewer has to check. What a later piece brings is not missing from this one.
 
+No dead or commented-out code, no unused binding, no setting at its default. No plan, notes or debugging leftovers on the branch.
+
 ## Tests come with the code
 
 - Unit tests for logic. A NixOS VM test for a command or service that runs Nix or reads a real cache.
 - A test fails without the change it covers.
 
-## Commits and pull requests say why
+## Commits and pull requests say why, in one short paragraph
 
-- Conventional Commits: a short imperative header, and a body that says why. The diff already says what.
-- A pull request's title is such a header.
-- A pull request's description names each new dependency and says why the standard library, nixpkgs or an existing dependency is not enough.
+- **Header.** Conventional Commits, imperative, 72 characters or fewer. A pull request's title is such a header.
+- **Body.** One short paragraph, six lines at most, that says why. The diff already says what, so the body lists no files, retells no code and repeats no `AGENTS.md`. A header that says it all needs no body.
+- **Evidence.** Only the command, the error or the measurement that the reason rests on may stand between the paragraph and the trailers.
+- **One concern per commit.** A refactor goes apart from the change it prepares.
+- A pull request's description opens with such a paragraph. It names each new dependency and says why the standard library, nixpkgs or an existing dependency is not enough.
 - It also lists each change to the interface: commands, flags, environment variables, exit codes, JSON output, files written for other programs to read, and NixOS module options.
 
 ## Public from the first commit
@@ -48,10 +52,39 @@ No names, paths or hosts from a private project, in code, tests, commits or pull
 - **The bot advises.** CI is the required check, because text in a pull request can steer a bot.
 - **A remark made twice becomes a rule.** It goes into an `AGENTS.md`, or into a lint.
 
-## Comments and README
+## Names carry the meaning
 
-- **Comments.** Few, in plain words. The reason for a change goes in the commit message.
-- **README.** Written for users, and as short as it can be.
+- Pick a name that says what the thing is: `eachSystem`, `showVersion`, `retry-lost-builder.sh`. A name that needs a comment is the wrong name.
+- Refactor before you comment. Bind the unclear expression to a name, or split the function, before you explain it.
+
+## Comments: find the fact's home first
+
+Before you write a comment, look for the fact's home. If it has one, write the fact there:
+
+| The fact | Its home |
+|---|---|
+| What a value is | Its name |
+| What a value may hold | Its type |
+| What a command, a flag or a module option does | Its help text or its `description` |
+| Why the change was made | The commit message |
+| How a called function behaves | That function's own documentation |
+| A rule for every change in a directory | That directory's `AGENTS.md` |
+| How a person uses the tool | `README.md` |
+
+- **Two lines is the ceiling.** Past that, change the code, or give the reason in the commit message.
+- **A comment never restates** the code, a name, an `AGENTS.md` or history.
+- **Write for a reader who has not made your mistake.** A note about a wrong turn you took costs every later reader.
+
+Two kinds of comment are left:
+
+- One line at the top of a file that says what the file is, where its name does not. In Go this is the [package comment](https://go.dev/doc/comment#package), in one file of the package.
+- A reason the code cannot show, such as `// version is replaced at build time.`
+
+A Go doc comment on a name is a comment like any other: write one only for what the name and the signature cannot show.
+
+## The README is for users
+
+As short as it can be.
 
 ## Design rules
 
@@ -85,6 +118,8 @@ These rules govern what you add or rewrite. Editing a file does not oblige you t
 ## Check before opening a pull request
 
 1. `nix flake check -L` passes. On a machine without KVM, `nix/tests/AGENTS.md` says what to check instead.
-2. `git log --format=%s main..HEAD | grep -vE '^[a-z]+(\([a-z0-9-]+\))?!?: '` prints nothing.
-3. Does the change add a dependency or change the interface? The pull request description says so.
-4. Does anything come from a private project: a name, a path, a host? Remove it.
+2. `git log --format=%s main..HEAD | grep -vE '^[a-z]+(\([a-z0-9-]+\))?!?: '` prints nothing, and neither does `git log --format=%s main..HEAD | awk 'length > 72'`.
+3. `git log --format='%x1e%h%n%b%x1f%n%(trailers)' main..HEAD | awk -v RS='\036' -F'\037' '{ n = gsub(/\n[^\n]/, "&", $1) - gsub(/\n[^\n]/, "&", $2); if (n > 6) { split($1, l, "\n"); print l[1], n } }'` lists each commit whose body is longer than six lines. The trailers do not count: [`%(trailers)`](https://git-scm.com/docs/pretty-formats#Documentation/pretty-formats.txt-trailersoption) gives them as Git reads them. What is past six lines is a command, an error or a measurement, or it goes.
+4. `git diff -U0 main...HEAD -- ':!*.md' | grep -E '^\+(.*[[:space:]])?(#|//|/\*)'` lists the comments the branch adds outside Markdown: [`:!`](https://git-scm.com/docs/gitglossary#Documentation/gitglossary.txt-exclude) excludes a path. Every hit passes the comment rules above.
+5. Does the change add a dependency or change the interface? The pull request description says so.
+6. Does anything come from a private project: a name, a path, a host? Remove it.
