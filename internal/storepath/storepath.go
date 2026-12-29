@@ -1,0 +1,103 @@
+// Package storepath parses store paths by the rules of Nix's path.cc:
+// https://github.com/NixOS/nix/blob/4c5b3e8b459e8eda95d41a876f9890a6a8ec405a/src/libstore/path.cc
+package storepath
+
+import (
+	"errors"
+	"fmt"
+	"strings"
+	"unicode/utf8"
+)
+
+const (
+	storeDir      = "/nix/store"
+	hashLen       = 32
+	nix32Alphabet = "0123456789abcdfghijklmnpqrsvwxyz"
+	maxNameLen    = 211
+	nameAlphabet  = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+-._?="
+)
+
+type Path struct {
+	baseName string
+}
+
+// Parse takes a path in full, /nix/store/<hash>-<name>, and nothing below it.
+func Parse(path string) (Path, error) {
+	inStore, found := strings.CutPrefix(path, storeDir+"/")
+	if !found {
+		return Path{}, fmt.Errorf("%q is not a store path: it is not in %s", path, storeDir)
+	}
+	baseName, below, isBelow := strings.Cut(inStore, "/")
+	if err := checkBaseName(baseName); err != nil {
+		return Path{}, fmt.Errorf("%q is not a store path: %w", path, err)
+	}
+	if isBelow {
+		return Path{}, fmt.Errorf("%q is not a store path: %q follows the name", path, "/"+below)
+	}
+	return Path{baseName}, nil
+}
+
+func ParseBaseName(baseName string) (Path, error) {
+	if err := checkBaseName(baseName); err != nil {
+		return Path{}, fmt.Errorf("%q is not the base name of a store path: %w", baseName, err)
+	}
+	return Path{baseName}, nil
+}
+
+func (p Path) Hash() string {
+	hash, _, _ := strings.Cut(p.baseName, "-")
+	return hash
+}
+
+func (p Path) Name() string {
+	_, name, _ := strings.Cut(p.baseName, "-")
+	return name
+}
+
+func (p Path) BaseName() string {
+	return p.baseName
+}
+
+func (p Path) String() string {
+	return storeDir + "/" + p.baseName
+}
+
+func checkBaseName(baseName string) error {
+	hash, name, found := strings.Cut(baseName, "-")
+	if !found {
+		return errors.New(`no "-" separates a hash from a name`)
+	}
+	if len(hash) != hashLen {
+		return fmt.Errorf("the hash is %d bytes long, not %d", len(hash), hashLen)
+	}
+	if c := firstOutside(hash, nix32Alphabet); c != "" {
+		return fmt.Errorf("the hash contains %q, which is not a Nix32 character", c)
+	}
+	return checkName(name)
+}
+
+func checkName(name string) error {
+	switch {
+	case name == "":
+		return errors.New("the name is empty")
+	case len(name) > maxNameLen:
+		return fmt.Errorf("the name is %d bytes long, more than %d", len(name), maxNameLen)
+	case name == "." || name == "..":
+		return fmt.Errorf("the name is %q", name)
+	case strings.HasPrefix(name, ".-"):
+		return errors.New(`the name starts with ".-"`)
+	case strings.HasPrefix(name, "..-"):
+		return errors.New(`the name starts with "..-"`)
+	}
+	if c := firstOutside(name, nameAlphabet); c != "" {
+		return fmt.Errorf("the name contains %q, which is not an ASCII letter, a digit or one of +-._?=", c)
+	}
+	return nil
+}
+
+// The result is a string so that a byte outside UTF-8 stays itself.
+func firstOutside(s, alphabet string) string {
+	rest := strings.TrimLeft(s, alphabet)
+	_, size := utf8.DecodeRuneInString(rest)
+	return rest[:size]
+}

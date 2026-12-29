@@ -13,6 +13,7 @@ buildGoModule (finalAttrs: {
     fileset = lib.fileset.unions [
       ../go.mod
       ../cmd
+      ../internal
     ];
   };
 
