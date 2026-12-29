@@ -42,6 +42,9 @@ jobs:
         with:
           nixbuild_token: ${{ secrets.NIXBUILD_TOKEN }}
           generate_summary_for: job
+          # Or a re-run gets the failure that nixbuild.net kept, without a build:
+          # https://docs.nixbuild.net/settings/#reuse-build-failures
+          settings: reuse-build-failures = false
 
       # The action sets up SSH for the runner user only, but the Nix daemon
       # connects as root. Copy the SSH config to root, with the token in it.
