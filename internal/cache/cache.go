@@ -1,0 +1,175 @@
+// Package cache reads binary caches over HTTP or from a folder, by the rules of Nix's cache stores:
+// https://github.com/NixOS/nix/blob/f9d3391f588f2b77a7b57d692d082b464d60cf91/src/libstore/http-binary-cache-store.cc
+package cache
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/Takishima/nix-ready/internal/narinfo"
+	"github.com/Takishima/nix-ready/internal/storepath"
+)
+
+const (
+	cacheInfoFile = "nix-cache-info"
+	// Nix's default for http-connections.
+	maxParallelRequests = 25
+	maxFileSize         = 4 << 20
+)
+
+var errTooLarge = fmt.Errorf("the file is larger than %d bytes", maxFileSize)
+
+type Client struct {
+	transport   *http.Transport
+	timeout     time.Duration
+	credentials []netrcEntry
+	slots       chan struct{}
+	sleep       func(context.Context, time.Duration) error
+}
+
+type Cache struct {
+	client  *Client
+	address string
+	fetch   fetcher
+}
+
+type fetcher func(ctx context.Context, file string) ([]byte, answer, error)
+
+type answer int
+
+const (
+	found answer = iota + 1
+	missing
+	forbidden
+)
+
+// NewClient goes without credentials when it cannot read the netrc file, as curl does.
+func NewClient(netrcFile string) *Client {
+	netrc, _ := os.ReadFile(netrcFile)
+	return &Client{
+		// http.DefaultTransport would take a proxy from the environment.
+		transport:   &http.Transport{IdleConnTimeout: idleTimeout},
+		timeout:     requestTimeout,
+		credentials: parseNetrc(string(netrc)),
+		slots:       make(chan struct{}, maxParallelRequests),
+		sleep:       sleep,
+	}
+}
+
+// Open checks nix-cache-info as BinaryCacheStore::init does in Nix's binary-cache-store.cc.
+// Unlike Nix, it never writes the file.
+func (c *Client) Open(ctx context.Context, address string) (*Cache, error) {
+	location, err := url.Parse(address)
+	if err != nil || location.Opaque != "" {
+		// Such an address may hold a password where url.Parse finds none, so the error leaves it out.
+		return nil, errors.New("the address of a cache is not a URL of the form scheme://host/path")
+	}
+	hasLogin := location.User != nil
+	// Nix reads the query as settings of its own and sends none of it.
+	location.User, location.RawQuery, location.ForceQuery = nil, "", false
+	cache := &Cache{client: c, address: location.String()}
+	switch {
+	case hasLogin:
+		return nil, fmt.Errorf("%s: a login in the address of a cache is not read", cache.address)
+	case (location.Scheme == "http" || location.Scheme == "https") && location.Hostname() != "":
+		cache.fetch = c.overHTTP(location)
+	case location.Scheme == "file" && location.Host == "" && filepath.IsAbs(location.Path):
+		cache.fetch = fromFolder(location.Path)
+	default:
+		return nil, fmt.Errorf("%s is not the address of a cache: it starts with none of http://host, https://host and file:///", cache.address)
+	}
+
+	cacheInfo, answer, err := cache.read(ctx, cacheInfoFile)
+	switch {
+	case err != nil:
+		return nil, err
+	case answer == forbidden:
+		return nil, fmt.Errorf("%s refuses to send %s", cache.address, cacheInfoFile)
+	case answer == missing && location.Scheme != "file":
+		return nil, fmt.Errorf("%s has no %s, so it is not a binary cache", cache.address, cacheInfoFile)
+	}
+	if err := checkStoreDir(string(cacheInfo)); err != nil {
+		return nil, fmt.Errorf("%s: %w", cache.address, err)
+	}
+	return cache, nil
+}
+
+// Lookup reports a narinfo for another path than the one asked for as missing: Nix's
+// substitution goal takes no such path from a cache.
+func (c *Cache) Lookup(ctx context.Context, path storepath.Path) (narinfo.Info, bool, error) {
+	file := path.Hash() + ".narinfo"
+	text, answer, err := c.read(ctx, file)
+	if err != nil || answer != found {
+		return narinfo.Info{}, false, err
+	}
+	info, err := narinfo.Parse(string(text))
+	if err != nil {
+		return narinfo.Info{}, false, fmt.Errorf("%s in %s: %w", file, c.address, err)
+	}
+	if info.StorePath != path {
+		return narinfo.Info{}, false, nil
+	}
+	return info, true, nil
+}
+
+func (c *Cache) read(ctx context.Context, file string) ([]byte, answer, error) {
+	select {
+	case c.client.slots <- struct{}{}:
+		defer func() { <-c.client.slots }()
+	case <-ctx.Done():
+	}
+	// With a free slot the select may take it although the context is cancelled, and a
+	// read from a folder asks no context.
+	if err := ctx.Err(); err != nil {
+		return nil, 0, fmt.Errorf("%s in %s: %w", file, c.address, err)
+	}
+	return c.fetch(ctx, file)
+}
+
+func fromFolder(folder string) fetcher {
+	return func(_ context.Context, file string) ([]byte, answer, error) {
+		opened, err := os.Open(filepath.Join(folder, file))
+		switch {
+		case errors.Is(err, fs.ErrNotExist):
+			return nil, missing, nil
+		case err != nil:
+			return nil, 0, err
+		}
+		defer opened.Close()
+		content, err := readWhole(opened)
+		if err != nil {
+			return nil, 0, fmt.Errorf("%s: %w", opened.Name(), err)
+		}
+		return content, found, nil
+	}
+}
+
+func readWhole(file io.Reader) ([]byte, error) {
+	content, err := io.ReadAll(io.LimitReader(file, maxFileSize+1))
+	if err == nil && len(content) > maxFileSize {
+		err = errTooLarge
+	}
+	return content, err
+}
+
+func checkStoreDir(cacheInfo string) error {
+	for line := range strings.SplitSeq(cacheInfo, "\n") {
+		name, value, found := strings.Cut(line, ":")
+		if !found || name != "StoreDir" {
+			continue
+		}
+		if storeDir := strings.Trim(value, " \t\r\n"); storeDir != storepath.StoreDir {
+			return fmt.Errorf("it is for the store directory %q, not %q", storeDir, storepath.StoreDir)
+		}
+	}
+	return nil
+}

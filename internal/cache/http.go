@@ -1,0 +1,165 @@
+package cache
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/url"
+	"slices"
+	"time"
+)
+
+const (
+	maxAttempts     = 5
+	firstRetryDelay = 100 * time.Millisecond
+	requestTimeout  = time.Minute
+	// As in http.DefaultTransport.
+	idleTimeout  = 90 * time.Second
+	maxRedirects = 10
+)
+
+var (
+	errTooManyRedirects  = fmt.Errorf("stopped after %d redirects", maxRedirects)
+	errBadRedirect       = errors.New("a redirect to an address that is not an http or https URL")
+	errRedirectWithLogin = errors.New("a redirect to an address with a login is not followed")
+)
+
+type transient struct{ error }
+
+func (c *Client) overHTTP(cache *url.URL) fetcher {
+	return func(ctx context.Context, file string) ([]byte, answer, error) {
+		address := cache.JoinPath(file)
+		for attempt := 1; ; attempt++ {
+			content, answer, err := c.get(ctx, address)
+			var failure transient
+			switch {
+			case !errors.As(err, &failure):
+				return content, answer, err
+			case attempt == maxAttempts:
+				return nil, 0, fmt.Errorf("%w, at attempt %d of %d", failure.error, attempt, maxAttempts)
+			}
+			if err := c.sleep(ctx, firstRetryDelay<<(attempt-1)); err != nil {
+				return nil, 0, &url.Error{Op: "Get", URL: address.String(), Err: err}
+			}
+		}
+	}
+}
+
+func (c *Client) get(ctx context.Context, address *url.URL) ([]byte, answer, error) {
+	failure := func(err error) error {
+		return &url.Error{Op: "Get", URL: address.String(), Err: err}
+	}
+	ctx, cancel := context.WithTimeout(ctx, c.timeout)
+	defer cancel()
+	response, err := c.follow(ctx, address)
+	if err != nil {
+		return nil, 0, transientUnlessFinal(failure(err))
+	}
+	defer response.Body.Close()
+
+	switch response.StatusCode {
+	case http.StatusOK:
+	case http.StatusNotFound, http.StatusGone:
+		return nil, missing, nil
+	case http.StatusForbidden:
+		return nil, forbidden, nil
+	default:
+		err := failure(fmt.Errorf("HTTP status %d", response.StatusCode))
+		if mayPassLater(response.StatusCode) {
+			return nil, 0, transient{err}
+		}
+		return nil, 0, err
+	}
+	content, err := readWhole(response.Body)
+	if err != nil {
+		return nil, 0, transientUnlessFinal(failure(err))
+	}
+	// Nix does not ask again for an answer that it cannot decode.
+	if content, err = decode(content, response.Header.Values("Content-Encoding")); err != nil {
+		return nil, 0, failure(err)
+	}
+	return content, found, nil
+}
+
+// follow asks the transport for each address itself: Go's client quotes a Location that it
+// cannot parse in its error and sends the last address on as Referer, signature and all.
+func (c *Client) follow(ctx context.Context, first *url.URL) (*http.Response, error) {
+	address := first
+	for redirects := 0; ; redirects++ {
+		request, err := http.NewRequestWithContext(ctx, http.MethodGet, address.String(), nil)
+		if err != nil {
+			return nil, errBadRedirect
+		}
+		// Naming the encodings keeps Go from undoing gzip itself.
+		request.Header.Set("Accept-Encoding", acceptedEncodings)
+		c.authorize(request, first)
+		response, err := c.transport.RoundTrip(request)
+		if err != nil {
+			return nil, err
+		}
+		// curl follows the Location of any status from 300 to 399.
+		location := response.Header.Get("Location")
+		if response.StatusCode/100 != 3 || location == "" {
+			return response, nil
+		}
+		response.Body.Close()
+		next, err := address.Parse(location)
+		switch {
+		case err != nil || (next.Scheme != "http" && next.Scheme != "https") || next.Hostname() == "":
+			return nil, errBadRedirect
+		case next.User != nil:
+			return nil, errRedirectWithLogin
+		case redirects == maxRedirects:
+			return nil, errTooManyRedirects
+		}
+		address = next
+	}
+}
+
+// authorize gives a request the login of its own host, as curl does, also after a redirect.
+// Unlike curl, it sends no login in clear once the cache was asked over HTTPS.
+func (c *Client) authorize(request *http.Request, first *url.URL) {
+	if first.Scheme == "https" && request.URL.Scheme != "https" {
+		return
+	}
+	if login, password, found := findLogin(c.credentials, request.URL.Hostname()); found {
+		request.SetBasicAuth(login, password)
+	}
+}
+
+// mayPassLater agrees with classifyError in Nix's filetransfer.cc from 400 up. Below that,
+// where Nix tries again, it does not.
+func mayPassLater(status int) bool {
+	switch status {
+	case http.StatusRequestTimeout, http.StatusTooManyRequests:
+		return true
+	case http.StatusNotImplemented, http.StatusHTTPVersionNotSupported, http.StatusNetworkAuthenticationRequired:
+		return false
+	}
+	return status >= 500
+}
+
+// Like Nix, it tries a lost connection again, and neither a timeout nor a redirect it does not follow.
+func transientUnlessFinal(err error) error {
+	var timeout interface{ Timeout() bool }
+	final := []error{context.Canceled, errTooManyRedirects, errBadRedirect, errRedirectWithLogin, errTooLarge}
+	switch {
+	case slices.ContainsFunc(final, func(target error) bool { return errors.Is(err, target) }):
+		return err
+	case errors.As(err, &timeout) && timeout.Timeout():
+		return err
+	}
+	return transient{err}
+}
+
+func sleep(ctx context.Context, delay time.Duration) error {
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}

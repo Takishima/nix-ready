@@ -12,12 +12,13 @@ buildGoModule (finalAttrs: {
     root = ../.;
     fileset = lib.fileset.unions [
       ../go.mod
+      ../go.sum
       ../cmd
       ../internal
     ];
   };
 
-  vendorHash = null;
+  vendorHash = "sha256-N4SpkxIjhcDNu+UkyQIW9NZSAVO15WtnIqovEPOU4ws=";
 
   ldflags = [
     "-s"
