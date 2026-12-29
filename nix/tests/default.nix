@@ -4,6 +4,8 @@
   stdenv,
   testers,
   package,
+  nix-fast-build-upstream,
+  nix-fast-build-fixed,
 }:
 let
   run =
@@ -30,10 +32,13 @@ let
 
         # With no network, the default cache would only fail slowly.
         nix.settings.substituters = lib.mkForce [ ];
+
+        # In software, a boot with one CPU can pass the test driver's limit.
+        virtualisation.cores = 2;
       };
 
       _module.args = {
-        inherit package;
+        inherit package nix-fast-build-upstream nix-fast-build-fixed;
         jobs = ./harness/jobs.nix;
         # A binary cache inside the VM, empty until a test uploads to it.
         cache = "file:///var/lib/binary-cache";

@@ -1,5 +1,91 @@
 {
   "nodes": {
+    "flake-parts": {
+      "inputs": {
+        "nixpkgs-lib": [
+          "nix-fast-build-fixed",
+          "nixpkgs"
+        ]
+      },
+      "locked": {
+        "lastModified": 1796169493,
+        "narHash": "sha256-Ljl9I/IJyDOIfWQtXod8f81JnDgc4HoveQrobekrtX4=",
+        "owner": "hercules-ci",
+        "repo": "flake-parts",
+        "rev": "63bf28d1422cb81de4e64a29cb4c7b92ca5d97fc",
+        "type": "github"
+      },
+      "original": {
+        "owner": "hercules-ci",
+        "repo": "flake-parts",
+        "type": "github"
+      }
+    },
+    "flake-parts_2": {
+      "inputs": {
+        "nixpkgs-lib": [
+          "nix-fast-build-upstream",
+          "nixpkgs"
+        ]
+      },
+      "locked": {
+        "lastModified": 1796169493,
+        "narHash": "sha256-Ljl9I/IJyDOIfWQtXod8f81JnDgc4HoveQrobekrtX4=",
+        "owner": "hercules-ci",
+        "repo": "flake-parts",
+        "rev": "63bf28d1422cb81de4e64a29cb4c7b92ca5d97fc",
+        "type": "github"
+      },
+      "original": {
+        "owner": "hercules-ci",
+        "repo": "flake-parts",
+        "type": "github"
+      }
+    },
+    "nix-fast-build-fixed": {
+      "inputs": {
+        "flake-parts": "flake-parts",
+        "nixpkgs": [
+          "nixpkgs"
+        ]
+      },
+      "locked": {
+        "lastModified": 1798564038,
+        "narHash": "sha256-MpGXneQALZ5Bu8jTZPZdSfr9aKKetf5dRe6t6tpvSi4=",
+        "owner": "Takishima",
+        "repo": "nix-fast-build",
+        "rev": "db85ad21ecc213411274b5ccb3a8366f73141263",
+        "type": "github"
+      },
+      "original": {
+        "owner": "Takishima",
+        "repo": "nix-fast-build",
+        "rev": "db85ad21ecc213411274b5ccb3a8366f73141263",
+        "type": "github"
+      }
+    },
+    "nix-fast-build-upstream": {
+      "inputs": {
+        "flake-parts": "flake-parts_2",
+        "nixpkgs": [
+          "nixpkgs"
+        ]
+      },
+      "locked": {
+        "lastModified": 1798374731,
+        "narHash": "sha256-zQ+D0lPKNHKThvJSANrw2OJeMd9GvfliDFb9oHLZRxY=",
+        "owner": "Mic92",
+        "repo": "nix-fast-build",
+        "rev": "2b7deb64eae05b82148a2a68b5d97a8f59ba3e65",
+        "type": "github"
+      },
+      "original": {
+        "owner": "Mic92",
+        "repo": "nix-fast-build",
+        "rev": "2b7deb64eae05b82148a2a68b5d97a8f59ba3e65",
+        "type": "github"
+      }
+    },
     "nixpkgs": {
       "locked": {
         "lastModified": 1798271609,
@@ -18,6 +104,8 @@
     },
     "root": {
       "inputs": {
+        "nix-fast-build-fixed": "nix-fast-build-fixed",
+        "nix-fast-build-upstream": "nix-fast-build-upstream",
         "nixpkgs": "nixpkgs"
       }
     }
