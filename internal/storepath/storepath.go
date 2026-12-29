@@ -9,8 +9,9 @@ import (
 	"unicode/utf8"
 )
 
+const StoreDir = "/nix/store"
+
 const (
-	storeDir      = "/nix/store"
 	hashLen       = 32
 	nix32Alphabet = "0123456789abcdfghijklmnpqrsvwxyz"
 	maxNameLen    = 211
@@ -23,9 +24,9 @@ type Path struct {
 
 // Parse takes a path in full, /nix/store/<hash>-<name>, and nothing below it.
 func Parse(path string) (Path, error) {
-	inStore, found := strings.CutPrefix(path, storeDir+"/")
+	inStore, found := strings.CutPrefix(path, StoreDir+"/")
 	if !found {
-		return Path{}, fmt.Errorf("%q is not a store path: it is not in %s", path, storeDir)
+		return Path{}, fmt.Errorf("%q is not a store path: it is not in %s", path, StoreDir)
 	}
 	baseName, below, isBelow := strings.Cut(inStore, "/")
 	if err := checkBaseName(baseName); err != nil {
@@ -59,7 +60,7 @@ func (p Path) BaseName() string {
 }
 
 func (p Path) String() string {
-	return storeDir + "/" + p.baseName
+	return StoreDir + "/" + p.baseName
 }
 
 func checkBaseName(baseName string) error {
