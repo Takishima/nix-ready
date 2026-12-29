@@ -3,6 +3,13 @@
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
 
+  nixConfig = {
+    extra-substituters = [ "https://nix-ready.cachix.org" ];
+    extra-trusted-public-keys = [
+      "nix-ready.cachix.org-1:c1u7AZhzMJQTmjbNBmp1DWfO6lygpD2Aq02uOuY/RAM="
+    ];
+  };
+
   outputs =
     { self, nixpkgs }:
     let
