@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   flake-check:
-    strategy:
+    strategy: &each-system
       fail-fast: false
       matrix:
         # One entry for each system in flake.nix, with a runner of that system.
@@ -56,3 +56,32 @@ jobs:
 
       - name: Check the flake
         run: .github/scripts/retry-lost-builder.sh nix flake check -L
+
+  # Builds on the runner: any branch can write to the nixbuild.net store, and
+  # users trust what this job pushes. A fork has no token to push with.
+  push-cache:
+    needs: flake-check
+    if: github.ref == 'refs/heads/main' && !github.event.repository.fork
+    strategy: *each-system
+    name: push-cache (${{ matrix.system }})
+    runs-on: ${{ matrix.runner }}
+    # Holds CACHIX_AUTH_TOKEN, and admits only main.
+    environment: main
+    steps:
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+
+      # The reference `nix run github:<repository>` resolves to at this commit,
+      # so the path pushed is the path a user asks the cache for.
+      - name: Build the package from GitHub's copy of the commit
+        run: nix build "github:$GITHUB_REPOSITORY/$GITHUB_SHA"
+
+      # skipPush: the action's own push ends green when the token is missing.
+      - uses: cachix/cachix-action@982fc1dcbd6f7b2fc2fffb14df5755bd482f4a1d # v18.0.0
+        with:
+          name: nix-ready
+          authToken: ${{ secrets.CACHIX_AUTH_TOKEN }}
+          skipPush: true
+          skipAddingSubstituter: true
+
+      - name: Push the package to the cache
+        run: cachix push nix-ready ./result
