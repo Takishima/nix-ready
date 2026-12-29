@@ -1,0 +1,35 @@
+name: watch-nix-fast-build
+
+on:
+  schedule:
+    # Mondays, off the hour: GitHub delays runs that start on it.
+    - cron: "23 5 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  # Builds on the runner, so the job needs no repository secret.
+  upstream-head:
+    strategy:
+      fail-fast: false
+      matrix:
+        # One entry for each system in flake.nix, with a runner of that system.
+        include:
+          - system: x86_64-linux
+            runner: ubuntu-latest
+          - system: aarch64-linux
+            runner: ubuntu-24.04-arm
+    name: upstream-head (${{ matrix.system }})
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+
+      # The override lasts for this run: with it, Nix writes no lock file.
+      - name: Check the flake with nix-fast-build at upstream's head
+        run: nix flake check -L --override-input nix-fast-build-upstream github:Mic92/nix-fast-build

@@ -4,7 +4,7 @@
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
 
-    # For nix/tests alone.
+    # For nix/tests alone. The weekly workflow moves this one to upstream's head.
     nix-fast-build-upstream = {
       url = "github:Mic92/nix-fast-build/2b7deb64eae05b82148a2a68b5d97a8f59ba3e65";
       inputs.nixpkgs.follows = "nixpkgs";
