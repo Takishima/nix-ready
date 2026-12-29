@@ -1,7 +1,20 @@
 {
   description = "Tell a CI job whether a Nix build result is ready in its caches";
 
-  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+  inputs = {
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+
+    # For nix/tests alone.
+    nix-fast-build-upstream = {
+      url = "github:Mic92/nix-fast-build/2b7deb64eae05b82148a2a68b5d97a8f59ba3e65";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
+    # The same, with the fix that stops the build on SIGTERM.
+    nix-fast-build-fixed = {
+      url = "github:Takishima/nix-fast-build/db85ad21ecc213411274b5ccb3a8366f73141263";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
+  };
 
   nixConfig = {
     extra-substituters = [ "https://nix-ready.cachix.org" ];
@@ -11,7 +24,12 @@
   };
 
   outputs =
-    { self, nixpkgs }:
+    {
+      self,
+      nixpkgs,
+      nix-fast-build-upstream,
+      nix-fast-build-fixed,
+    }:
     let
       systems = [
         "x86_64-linux"
@@ -81,6 +99,9 @@
           package,
           formatter,
         }:
+        let
+          nixFastBuild = input: input.packages.${pkgs.stdenv.hostPlatform.system}.default;
+        in
         {
           inherit package;
           formatting = pkgs.runCommand "formatting" { nativeBuildInputs = [ formatter ]; } ''
@@ -91,7 +112,11 @@
             touch $out
           '';
         }
-        // pkgs.callPackages ./nix/tests { inherit package; }
+        // pkgs.callPackages ./nix/tests {
+          inherit package;
+          nix-fast-build-upstream = nixFastBuild nix-fast-build-upstream;
+          nix-fast-build-fixed = nixFastBuild nix-fast-build-fixed;
+        }
       );
     };
 }
