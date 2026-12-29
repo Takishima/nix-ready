@@ -1,0 +1,843 @@
+package cache
+
+import (
+	"compress/flate"
+	"compress/gzip"
+	"compress/zlib"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"reflect"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/andybalholm/brotli"
+	"github.com/klauspost/compress/zstd"
+
+	"github.com/Takishima/nix-ready/internal/storepath"
+)
+
+const (
+	hash         = "0123456789abcdfghijklmnpqrsvwxyz"
+	baseName     = hash + "-hello-2.12.1"
+	narinfoFile  = hash + ".narinfo"
+	storeDirLine = "StoreDir: /nix/store\n"
+	narinfoRest  = "URL: nar/hello.nar.xz\n" +
+		"NarHash: sha256:0hk5p0nnk6ma30l7d8c91gj2az9db0nw5yxzj4g7y8bi4ar916b6\n" +
+		"NarSize: 279592\n"
+	helloNarinfo = "StorePath: /nix/store/" + baseName + "\n" + narinfoRest
+)
+
+func storePath(t *testing.T, baseName string) storepath.Path {
+	t.Helper()
+	path, err := storepath.ParseBaseName(baseName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// fakeCache answers for nix-cache-info itself and hands every other request to narinfos.
+func fakeCache(t *testing.T, narinfos http.HandlerFunc) *httptest.Server {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/"+cacheInfoFile) {
+			io.WriteString(w, storeDirLine)
+			return
+		}
+		narinfos(w, r)
+	}))
+	t.Cleanup(server.Close)
+	return server
+}
+
+func respond(status int, body string) http.HandlerFunc {
+	return func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(status)
+		io.WriteString(w, body)
+	}
+}
+
+// moved sends a request for the narinfo on to another path of the cache, which holds it.
+func moved(status int) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/"+narinfoFile {
+			w.Header().Set("Location", "/moved")
+			w.WriteHeader(status)
+			return
+		}
+		io.WriteString(w, helloNarinfo)
+	}
+}
+
+// encoded sends body with one Content-Encoding line for each of encodings.
+func encoded(body string, encodings ...string) http.HandlerFunc {
+	return func(w http.ResponseWriter, _ *http.Request) {
+		w.Header()["Content-Encoding"] = encodings
+		io.WriteString(w, body)
+	}
+}
+
+type compressor func(io.Writer) io.WriteCloser
+
+func gzipped(w io.Writer) io.WriteCloser  { return gzip.NewWriter(w) }
+func zlibbed(w io.Writer) io.WriteCloser  { return zlib.NewWriter(w) }
+func brotlied(w io.Writer) io.WriteCloser { return brotli.NewWriter(w) }
+
+func deflated(w io.Writer) io.WriteCloser {
+	writer, _ := flate.NewWriter(w, flate.DefaultCompression)
+	return writer
+}
+
+func zstded(w io.Writer) io.WriteCloser {
+	writer, _ := zstd.NewWriter(w)
+	return writer
+}
+
+// compress encodes content with each step in turn, as a server that names them in that order.
+func compress(content string, steps ...compressor) string {
+	for _, step := range steps {
+		var encoded strings.Builder
+		writer := step(&encoded)
+		io.WriteString(writer, content)
+		writer.Close()
+		content = encoded.String()
+	}
+	return content
+}
+
+// zstdFrame holds content unpacked, in a frame that asks for a window of 2^windowLog bytes.
+func zstdFrame(content string, windowLog int) string {
+	block := len(content)<<3 | 1
+	header := []byte{0x28, 0xb5, 0x2f, 0xfd, 0, byte(windowLog-10) << 3, byte(block), byte(block >> 8), byte(block >> 16)}
+	return string(header) + content
+}
+
+func clientWithoutWaits(netrcFile string) (*Client, *[]time.Duration) {
+	client := NewClient(netrcFile)
+	var delays []time.Duration
+	client.sleep = func(_ context.Context, delay time.Duration) error {
+		delays = append(delays, delay)
+		return nil
+	}
+	return client, &delays
+}
+
+func open(t *testing.T, client *Client, address string) *Cache {
+	t.Helper()
+	cache, err := client.Open(t.Context(), address)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cache
+}
+
+func writeFile(t *testing.T, folder, name, content string) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(folder, name), []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestLookup(t *testing.T) {
+	tests := []struct {
+		name    string
+		answer  http.HandlerFunc
+		found   bool
+		failure string
+	}{
+		{name: "a narinfo", answer: respond(200, helloNarinfo), found: true},
+		{name: "a narinfo sent as gzip", answer: encoded(compress(helloNarinfo, gzipped), "gzip"), found: true},
+		{name: "a narinfo sent as identity", answer: encoded(helloNarinfo, "identity"), found: true},
+		{name: "a narinfo sent as x-gzip", answer: encoded(compress(helloNarinfo, gzipped), "x-gzip"), found: true},
+		{name: "a narinfo sent as deflate", answer: encoded(compress(helloNarinfo, zlibbed), "deflate"), found: true},
+		{
+			name:   "a narinfo sent as deflate without the zlib header",
+			answer: encoded(compress(helloNarinfo, deflated), "deflate"),
+			found:  true,
+		},
+		{
+			name:   "deflate without the zlib header and four bytes after it",
+			answer: encoded(compress(helloNarinfo, deflated)+"more", "deflate"),
+			found:  true,
+		},
+		{name: "a narinfo sent as br", answer: encoded(compress(helloNarinfo, brotlied), "br"), found: true},
+		{name: "a narinfo sent as zstd", answer: encoded(compress(helloNarinfo, zstded), "zstd"), found: true},
+		{name: "zstd with the largest window that Nix takes", answer: encoded(zstdFrame(helloNarinfo, 27), "zstd"), found: true},
+		{
+			name:   "a narinfo encoded five times, named on two lines",
+			answer: encoded(compress(helloNarinfo, zstded, brotlied, zlibbed, gzipped), "ZSTD, br", ",deflate ,, gzip, none"),
+			found:  true,
+		},
+		{
+			name: "a cache that answers only who takes the encodings of Nix",
+			answer: func(w http.ResponseWriter, r *http.Request) {
+				if r.Header.Get("Accept-Encoding") != "deflate, gzip, br, zstd" {
+					w.WriteHeader(http.StatusNotAcceptable)
+					return
+				}
+				io.WriteString(w, helloNarinfo)
+			},
+			found: true,
+		},
+		{
+			name: "a narinfo that names another address",
+			answer: func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/"+narinfoFile {
+					http.NotFound(w, r)
+					return
+				}
+				w.Header().Set("Location", "/moved")
+				io.WriteString(w, helloNarinfo)
+			},
+			found: true,
+		},
+		{name: "a narinfo behind a 300", answer: moved(300), found: true},
+		{name: "a narinfo behind a 302", answer: moved(302), found: true},
+		{name: "a narinfo behind a 399", answer: moved(399), found: true},
+		{name: "404", answer: respond(404, "not here")},
+		{name: "410", answer: respond(410, "")},
+		{name: "403", answer: respond(403, "")},
+		{name: "a narinfo for another path with the same hash", answer: respond(200, "StorePath: /nix/store/"+hash+"-other-1.0\n"+narinfoRest)},
+		{name: "302 without an address", answer: respond(302, ""), failure: "HTTP status 302"},
+		{name: "400", answer: respond(400, ""), failure: "HTTP status 400"},
+		{name: "401", answer: respond(401, ""), failure: "HTTP status 401"},
+		{name: "407", answer: respond(407, ""), failure: "HTTP status 407"},
+		{name: "501", answer: respond(501, ""), failure: "HTTP status 501"},
+		{name: "505", answer: respond(505, ""), failure: "HTTP status 505"},
+		{name: "511", answer: respond(511, ""), failure: "HTTP status 511"},
+		{name: "a file that is no narinfo", answer: respond(200, "<html>"), failure: narinfoFile},
+		{name: "an encoding that Nix does not decode", answer: encoded(helloNarinfo, "bzip2"), failure: `Content-Encoding "bzip2"`},
+		{name: "a body that is not in its encoding", answer: encoded(helloNarinfo, "gzip"), failure: `Content-Encoding "gzip"`},
+		{
+			name:    "six encodings",
+			answer:  encoded(helloNarinfo, "none, none, none, none, none, none"),
+			failure: "6 encodings",
+		},
+		{
+			name:    "a narinfo split over two gzip members",
+			answer:  encoded(compress(helloNarinfo[:40], gzipped)+compress(helloNarinfo[40:], gzipped), "gzip"),
+			failure: `Content-Encoding "gzip"`,
+		},
+		{
+			name:    "gzip with a byte after its end",
+			answer:  encoded(compress(helloNarinfo, gzipped)+"x", "gzip"),
+			failure: "bytes follow",
+		},
+		{
+			name:    "deflate with a byte after its end",
+			answer:  encoded(compress(helloNarinfo, zlibbed)+"x", "deflate"),
+			failure: "bytes follow",
+		},
+		{
+			name:    "deflate without the zlib header and five bytes after it",
+			answer:  encoded(compress(helloNarinfo, deflated)+"more!", "deflate"),
+			failure: "bytes follow",
+		},
+		{
+			name:    "zstd with a larger window than Nix takes",
+			answer:  encoded(zstdFrame(helloNarinfo, 28), "zstd"),
+			failure: `Content-Encoding "zstd"`,
+		},
+		{
+			name:    "gzip that decodes to more than the size limit",
+			answer:  encoded(compress(strings.Repeat("x", maxFileSize+1), gzipped), "gzip"),
+			failure: "larger than",
+		},
+		{
+			name:    "zstd that decodes to more than the size limit",
+			answer:  encoded(compress(strings.Repeat("x", maxFileSize+1), zstded), "zstd"),
+			failure: "larger than",
+		},
+		{name: "a file over the size limit", answer: respond(200, strings.Repeat("x", maxFileSize+1)), failure: "larger than"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server := fakeCache(t, tt.answer)
+			client, delays := clientWithoutWaits("")
+			path := storePath(t, baseName)
+
+			info, found, err := open(t, client, server.URL).Lookup(t.Context(), path)
+
+			if found != tt.found || (err != nil) != (tt.failure != "") {
+				t.Fatalf("Lookup gave found %v and the error %v", found, err)
+			}
+			if found && (info.StorePath != path || info.URL != "nar/hello.nar.xz") {
+				t.Errorf("Lookup gave the narinfo of %s with the URL %q", info.StorePath, info.URL)
+			}
+			if err != nil && !(strings.Contains(err.Error(), tt.failure) && strings.Contains(err.Error(), server.URL)) {
+				t.Errorf("the error %q names neither %q nor the cache", err, tt.failure)
+			}
+			if len(*delays) != 0 {
+				t.Errorf("Lookup tried again %d times", len(*delays))
+			}
+		})
+	}
+}
+
+func TestOpenReadsCacheInfo(t *testing.T) {
+	tests := []struct {
+		name    string
+		answer  http.HandlerFunc
+		failure string
+	}{
+		{name: "the store directory", answer: respond(200, storeDirLine)},
+		{name: "blanks and CRLF", answer: respond(200, "StoreDir:   /nix/store \r\nPriority: 40\r\n")},
+		{name: "sent as br", answer: encoded(compress(storeDirLine, brotlied), "br")},
+		{name: "empty, under an encoding that Nix does not decode", answer: encoded("", "bzip2")},
+		{name: "no StoreDir line", answer: respond(200, "")},
+		{name: "another store directory", answer: respond(200, "StoreDir: /gnu/store\n"), failure: `"/gnu/store"`},
+		{name: "a slash after the store directory", answer: respond(200, "StoreDir: /nix/store/\n"), failure: `"/nix/store/"`},
+		{name: "a second StoreDir line", answer: respond(200, storeDirLine+"StoreDir: /gnu/store\n"), failure: `"/gnu/store"`},
+		{name: "404", answer: respond(404, ""), failure: "not a binary cache"},
+		{name: "410", answer: respond(410, ""), failure: "not a binary cache"},
+		{name: "403", answer: respond(403, ""), failure: "refuses"},
+		{name: "401", answer: respond(401, ""), failure: "HTTP status 401"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server := httptest.NewServer(tt.answer)
+			t.Cleanup(server.Close)
+			client, _ := clientWithoutWaits("")
+
+			_, err := client.Open(t.Context(), server.URL)
+
+			if (err != nil) != (tt.failure != "") {
+				t.Fatalf("Open gave the error %v", err)
+			}
+			if err != nil && !(strings.Contains(err.Error(), tt.failure) && strings.Contains(err.Error(), server.URL)) {
+				t.Errorf("the error %q names neither %q nor the cache", err, tt.failure)
+			}
+		})
+	}
+}
+
+func TestOpenAsksBelowThePathOfTheAddress(t *testing.T) {
+	for _, suffix := range []string{"/prefix", "/prefix/", "/prefix?priority=5", "/prefix?"} {
+		t.Run(suffix, func(t *testing.T) {
+			var (
+				mu    sync.Mutex
+				asked []string
+			)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				asked = append(asked, r.URL.RequestURI())
+				mu.Unlock()
+				io.WriteString(w, storeDirLine)
+			}))
+			t.Cleanup(server.Close)
+			client, _ := clientWithoutWaits("")
+
+			open(t, client, server.URL+suffix).Lookup(t.Context(), storePath(t, baseName))
+
+			mu.Lock()
+			defer mu.Unlock()
+			if want := []string{"/prefix/" + cacheInfoFile, "/prefix/" + narinfoFile}; !reflect.DeepEqual(asked, want) {
+				t.Errorf("the cache was asked for %q, want %q", asked, want)
+			}
+		})
+	}
+}
+
+func TestOpenRefusesAnAddress(t *testing.T) {
+	const noCache, noURL, login = "is not the address of a cache", "is not a URL", "a login in the address"
+	tests := []struct {
+		address, failure string
+	}{
+		{address: "ftp://cache.example/", failure: noCache},
+		{address: "s3://bucket", failure: noCache},
+		{address: "/var/cache", failure: noCache},
+		{address: "file://cache.example/var/cache", failure: noCache},
+		{address: "file://", failure: noCache},
+		{address: "file:var/cache", failure: noURL},
+		{address: "https://", failure: noCache},
+		{address: "http:///prefix", failure: noCache},
+		{address: "https:cache.example/prefix", failure: noURL},
+		{address: "https://alice:s3cret@cache.example/", failure: login},
+		{address: "https://s3cret@cache.example/", failure: login},
+		{address: "https://alice:s3cret@cache.example/%zz", failure: noURL},
+		{address: "https:alice:s3cret@cache.example", failure: noURL},
+		{address: "alice:s3cret@cache.example", failure: noURL},
+	}
+	for _, tt := range tests {
+		t.Run(tt.address, func(t *testing.T) {
+			client, delays := clientWithoutWaits("")
+
+			_, err := client.Open(t.Context(), tt.address)
+
+			if err == nil || !strings.Contains(err.Error(), tt.failure) || len(*delays) != 0 {
+				t.Fatalf("Open gave the error %v after %d more attempts, want one that holds %q at once", err, len(*delays), tt.failure)
+			}
+			if strings.Contains(err.Error(), "alice") || strings.Contains(err.Error(), "s3cret") {
+				t.Errorf("the error %q holds the login", err)
+			}
+		})
+	}
+}
+
+func TestFolderCache(t *testing.T) {
+	const absent = "zyxwvsrqpnmlkjihgfdcba9876543210-glibc-2.40"
+	folder := t.TempDir()
+	writeFile(t, folder, cacheInfoFile, storeDirLine)
+	writeFile(t, folder, narinfoFile, helloNarinfo)
+	client, _ := clientWithoutWaits("")
+
+	t.Run("a narinfo", func(t *testing.T) {
+		path := storePath(t, baseName)
+		info, found, err := open(t, client, "file://"+folder).Lookup(t.Context(), path)
+		if !found || err != nil || info.StorePath != path {
+			t.Errorf("Lookup gave the narinfo of %s, found %v and the error %v", info.StorePath, found, err)
+		}
+	})
+	t.Run("a space in the address", func(t *testing.T) {
+		spaced := filepath.Join(t.TempDir(), "my cache")
+		if err := os.Mkdir(spaced, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		writeFile(t, spaced, narinfoFile, helloNarinfo)
+		address := "file://" + strings.ReplaceAll(spaced, " ", "%20")
+		if _, found, err := open(t, client, address).Lookup(t.Context(), storePath(t, baseName)); !found || err != nil {
+			t.Errorf("Lookup gave found %v and the error %v", found, err)
+		}
+	})
+	t.Run("no file", func(t *testing.T) {
+		if _, found, err := open(t, client, "file://"+folder).Lookup(t.Context(), storePath(t, absent)); found || err != nil {
+			t.Errorf("Lookup gave found %v and the error %v", found, err)
+		}
+	})
+	t.Run("no folder", func(t *testing.T) {
+		address := "file://" + filepath.Join(t.TempDir(), "absent")
+		if _, found, err := open(t, client, address).Lookup(t.Context(), storePath(t, baseName)); found || err != nil {
+			t.Errorf("Lookup gave found %v and the error %v", found, err)
+		}
+	})
+	t.Run("a folder in place of the narinfo", func(t *testing.T) {
+		unreadable := filepath.Join(folder, "00000000000000000000000000000000.narinfo")
+		if err := os.Mkdir(unreadable, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		path := storePath(t, "00000000000000000000000000000000-hello-2.12.1")
+		_, found, err := open(t, client, "file://"+folder).Lookup(t.Context(), path)
+		if found || err == nil || !strings.Contains(err.Error(), unreadable) {
+			t.Errorf("Lookup gave found %v and the error %v", found, err)
+		}
+	})
+	t.Run("a file in place of the folder", func(t *testing.T) {
+		address := "file://" + filepath.Join(folder, narinfoFile)
+		if _, err := client.Open(t.Context(), address); err == nil {
+			t.Error("Open gave no error")
+		}
+	})
+	t.Run("another store directory", func(t *testing.T) {
+		other := t.TempDir()
+		writeFile(t, other, cacheInfoFile, "StoreDir: /gnu/store\n")
+		if _, err := client.Open(t.Context(), "file://"+other); err == nil || !strings.Contains(err.Error(), other) {
+			t.Errorf("Open gave the error %v", err)
+		}
+	})
+}
+
+// Go picks between a free slot and a cancelled context at random, so one try shows nothing.
+func TestFolderCacheStopsWhenCancelled(t *testing.T) {
+	const absent = "zyxwvsrqpnmlkjihgfdcba9876543210-glibc-2.40"
+	folder, empty := t.TempDir(), t.TempDir()
+	writeFile(t, folder, cacheInfoFile, storeDirLine)
+	client, _ := clientWithoutWaits("")
+	cache := open(t, client, "file://"+folder)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	for range 100 {
+		_, found, err := cache.Lookup(ctx, storePath(t, absent))
+		if found || !errors.Is(err, context.Canceled) || !strings.Contains(err.Error(), " in file://"+folder) {
+			t.Fatalf("Lookup gave found %v and the error %v", found, err)
+		}
+		if _, err := client.Open(ctx, "file://"+empty); !errors.Is(err, context.Canceled) {
+			t.Fatalf("Open gave the error %v", err)
+		}
+	}
+}
+
+func TestLookupPassesOnALaterAttempt(t *testing.T) {
+	var requests atomic.Int32
+	server := fakeCache(t, func(w http.ResponseWriter, _ *http.Request) {
+		if requests.Add(1) <= 2 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		io.WriteString(w, helloNarinfo)
+	})
+	client, delays := clientWithoutWaits("")
+
+	_, found, err := open(t, client, server.URL).Lookup(t.Context(), storePath(t, baseName))
+
+	if !found || err != nil {
+		t.Errorf("Lookup gave found %v and the error %v", found, err)
+	}
+	if want := []time.Duration{100 * time.Millisecond, 200 * time.Millisecond}; !reflect.DeepEqual(*delays, want) {
+		t.Errorf("Lookup waited %v between its attempts, want %v", *delays, want)
+	}
+}
+
+func TestLookupGivesUpAfterTheLastAttempt(t *testing.T) {
+	growing := []time.Duration{100 * time.Millisecond, 200 * time.Millisecond, 400 * time.Millisecond, 800 * time.Millisecond}
+	for _, status := range []int{408, 429, 500, 502, 503, 504} {
+		t.Run(fmt.Sprint(status), func(t *testing.T) {
+			var requests atomic.Int32
+			server := fakeCache(t, func(w http.ResponseWriter, _ *http.Request) {
+				requests.Add(1)
+				w.WriteHeader(status)
+			})
+			client, delays := clientWithoutWaits("")
+
+			_, found, err := open(t, client, server.URL).Lookup(t.Context(), storePath(t, baseName))
+
+			if found || err == nil || !strings.Contains(err.Error(), fmt.Sprintf("HTTP status %d, at attempt 5 of 5", status)) {
+				t.Errorf("Lookup gave found %v and the error %v", found, err)
+			}
+			if requests.Load() != 5 || !reflect.DeepEqual(*delays, growing) {
+				t.Errorf("Lookup asked %d times and waited %v, want 5 times and %v", requests.Load(), *delays, growing)
+			}
+		})
+	}
+}
+
+func TestLookupTriesALostConnectionAgain(t *testing.T) {
+	server := fakeCache(t, respond(200, helloNarinfo))
+	client, delays := clientWithoutWaits("")
+	cache := open(t, client, server.URL)
+	server.Close()
+
+	_, found, err := cache.Lookup(t.Context(), storePath(t, baseName))
+
+	if found || err == nil || len(*delays) != 4 {
+		t.Errorf("Lookup gave found %v and the error %v after %d more attempts, want 4", found, err, len(*delays))
+	}
+}
+
+func TestLookupStopsAfterTenRedirects(t *testing.T) {
+	var requests atomic.Int32
+	server := fakeCache(t, func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		http.Redirect(w, r, r.URL.Path, http.StatusFound)
+	})
+	client, delays := clientWithoutWaits("")
+
+	_, found, err := open(t, client, server.URL).Lookup(t.Context(), storePath(t, baseName))
+
+	if found || !errors.Is(err, errTooManyRedirects) {
+		t.Errorf("Lookup gave found %v and the error %v", found, err)
+	}
+	if requests.Load() != 11 || len(*delays) != 0 {
+		t.Errorf("Lookup asked %d times and tried again %d times, want 11 and 0", requests.Load(), len(*delays))
+	}
+}
+
+func TestErrorNamesTheAddressAskedNotWhereARedirectLed(t *testing.T) {
+	refusing := httptest.NewServer(http.NotFoundHandler())
+	refusing.Close()
+	server := fakeCache(t, func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, refusing.URL+"/bucket?X-Amz-Signature=s3cret", http.StatusFound)
+	})
+	client, _ := clientWithoutWaits("")
+
+	_, found, err := open(t, client, server.URL).Lookup(t.Context(), storePath(t, baseName))
+
+	if found || err == nil || !strings.Contains(err.Error(), server.URL+"/"+narinfoFile) || strings.Contains(err.Error(), "s3cret") {
+		t.Errorf("Lookup gave found %v and the error %v", found, err)
+	}
+}
+
+func TestLookupReportsATimeoutAsAnError(t *testing.T) {
+	server := fakeCache(t, func(_ http.ResponseWriter, r *http.Request) { <-r.Context().Done() })
+	client, delays := clientWithoutWaits("")
+	cache := open(t, client, server.URL)
+	client.timeout = time.Millisecond
+
+	_, found, err := cache.Lookup(t.Context(), storePath(t, baseName))
+
+	var timeout interface{ Timeout() bool }
+	if found || !errors.As(err, &timeout) || !timeout.Timeout() {
+		t.Errorf("Lookup gave found %v and the error %v", found, err)
+	}
+	if len(*delays) != 0 {
+		t.Errorf("Lookup tried again %d times", len(*delays))
+	}
+}
+
+func TestLookupStopsWhenCancelled(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	var requests atomic.Int32
+	server := fakeCache(t, func(_ http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		cancel()
+		<-r.Context().Done()
+	})
+	client, delays := clientWithoutWaits("")
+
+	_, found, err := open(t, client, server.URL).Lookup(ctx, storePath(t, baseName))
+
+	if found || !errors.Is(err, context.Canceled) {
+		t.Errorf("Lookup gave found %v and the error %v", found, err)
+	}
+	if requests.Load() != 1 || len(*delays) != 0 {
+		t.Errorf("Lookup asked %d times and tried again %d times, want 1 and 0", requests.Load(), len(*delays))
+	}
+}
+
+func TestLookupStopsWhenCancelledBetweenAttempts(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	var requests atomic.Int32
+	server := fakeCache(t, func(w http.ResponseWriter, _ *http.Request) {
+		requests.Add(1)
+		w.WriteHeader(http.StatusServiceUnavailable)
+	})
+	client := NewClient("")
+	var stopped error
+	client.sleep = func(ctx context.Context, delay time.Duration) error {
+		cancel()
+		stopped = sleep(ctx, delay)
+		return stopped
+	}
+
+	_, found, err := open(t, client, server.URL).Lookup(ctx, storePath(t, baseName))
+
+	if !errors.Is(stopped, context.Canceled) {
+		t.Errorf("the wait for the next attempt ended with %v", stopped)
+	}
+	if found || !errors.Is(err, context.Canceled) || requests.Load() != 1 {
+		t.Errorf("Lookup gave found %v and the error %v after %d requests, want 1", found, err, requests.Load())
+	}
+	if !strings.Contains(err.Error(), server.URL+"/"+narinfoFile) {
+		t.Errorf("the error %v does not name the address", err)
+	}
+}
+
+func TestCredentialsComeFromTheNetrcFile(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		login, password, _ := r.BasicAuth()
+		switch {
+		case login != "alice" || password != "s3cret":
+			w.WriteHeader(http.StatusUnauthorized)
+		case strings.HasSuffix(r.URL.Path, cacheInfoFile):
+			io.WriteString(w, storeDirLine)
+		default:
+			io.WriteString(w, helloNarinfo)
+		}
+	}))
+	t.Cleanup(server.Close)
+	netrcFile := filepath.Join(t.TempDir(), "netrc")
+
+	t.Run("the login of the host", func(t *testing.T) {
+		writeFile(t, filepath.Dir(netrcFile), "netrc", "machine 127.0.0.1 login alice password s3cret\n")
+		client, _ := clientWithoutWaits(netrcFile)
+		if _, found, err := open(t, client, server.URL).Lookup(t.Context(), storePath(t, baseName)); !found || err != nil {
+			t.Errorf("Lookup gave found %v and the error %v", found, err)
+		}
+	})
+	t.Run("a wrong password", func(t *testing.T) {
+		writeFile(t, filepath.Dir(netrcFile), "netrc", "machine 127.0.0.1 login alice password wr0ng\n")
+		client, _ := clientWithoutWaits(netrcFile)
+		_, err := client.Open(t.Context(), server.URL)
+		if err == nil || !strings.Contains(err.Error(), "HTTP status 401") || strings.Contains(err.Error(), "wr0ng") {
+			t.Errorf("Open gave the error %v", err)
+		}
+	})
+	t.Run("no file", func(t *testing.T) {
+		client, _ := clientWithoutWaits(filepath.Join(t.TempDir(), "absent"))
+		if _, err := client.Open(t.Context(), server.URL); err == nil || !strings.Contains(err.Error(), "HTTP status 401") {
+			t.Errorf("Open gave the error %v", err)
+		}
+	})
+}
+
+// hosts answers for every host of a redirect test: it sends a request for the narinfo on to
+// target, a request for /signed on to second.example, and records what else arrives.
+type hosts struct {
+	target string
+	mu     sync.Mutex
+	seen   []string
+}
+
+func (h *hosts) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	switch r.URL.Path {
+	case "/" + cacheInfoFile:
+		io.WriteString(w, storeDirLine)
+	case "/" + narinfoFile:
+		w.Header().Set("Location", h.target)
+		w.WriteHeader(http.StatusFound)
+	case "/signed":
+		http.Redirect(w, r, "http://second.example/moved", http.StatusFound)
+	default:
+		login, password, _ := r.BasicAuth()
+		h.mu.Lock()
+		h.seen = append(h.seen, fmt.Sprintf("%s%s login=%s:%s referer=%s", r.Host, r.URL.Path, login, password, r.Referer()))
+		h.mu.Unlock()
+		http.NotFound(w, r)
+	}
+}
+
+// reach makes the client find every host at the fake servers: over HTTPS at secure, else at plain.
+func reach(client *Client, plain, secure *httptest.Server) {
+	client.transport.TLSClientConfig = secure.Client().Transport.(*http.Transport).TLSClientConfig
+	client.transport.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+		server := plain
+		if strings.HasSuffix(address, ":443") {
+			server = secure
+		}
+		var dialer net.Dialer
+		return dialer.DialContext(ctx, network, server.Listener.Addr().String())
+	}
+}
+
+func TestLookupAfterARedirect(t *testing.T) {
+	const netrc = "machine first.example login alice password one\n" +
+		"machine second.example login bob password two\n" +
+		"machine example.com login carol password three\n"
+	tests := []struct {
+		name, cache, target string
+		seen                []string
+		failure             error
+	}{
+		{
+			name: "the login of the next host", cache: "http://first.example", target: "http://second.example/moved",
+			seen: []string{"second.example/moved login=bob:two referer="},
+		},
+		{
+			name: "no login for a subdomain", cache: "http://first.example", target: "http://sub.first.example/moved",
+			seen: []string{"sub.first.example/moved login=: referer="},
+		},
+		{
+			name: "the same host", cache: "http://first.example", target: "/moved",
+			seen: []string{"first.example/moved login=alice:one referer="},
+		},
+		{
+			name: "from https to https", cache: "https://example.com", target: "/moved",
+			seen: []string{"example.com/moved login=carol:three referer="},
+		},
+		{
+			name: "no login in clear after https", cache: "https://example.com", target: "http://example.com/moved",
+			seen: []string{"example.com/moved login=: referer="},
+		},
+		{
+			name: "no Referer with a signature", cache: "http://first.example", target: "/signed?X-Amz-Signature=s1gnature",
+			seen: []string{"second.example/moved login=bob:two referer="},
+		},
+		{
+			name: "a login in the redirect", cache: "http://first.example", target: "http://bob:hunter2@second.example/moved",
+			failure: errRedirectWithLogin,
+		},
+		{
+			name: "no URL", cache: "http://first.example", target: "https://bob:hunter2@second.example/%zz?X-Amz-Signature=s1gnature",
+			failure: errBadRedirect,
+		},
+		{
+			name: "another scheme", cache: "http://first.example", target: "ftp://second.example/moved",
+			failure: errBadRedirect,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			handler := &hosts{target: tt.target}
+			plain, secure := httptest.NewServer(handler), httptest.NewTLSServer(handler)
+			t.Cleanup(plain.Close)
+			t.Cleanup(secure.Close)
+			folder := t.TempDir()
+			writeFile(t, folder, "netrc", netrc)
+			client, delays := clientWithoutWaits(filepath.Join(folder, "netrc"))
+			reach(client, plain, secure)
+
+			_, found, err := open(t, client, tt.cache).Lookup(t.Context(), storePath(t, baseName))
+
+			if found || !errors.Is(err, tt.failure) || len(*delays) != 0 {
+				t.Errorf("Lookup gave found %v and the error %v, and tried again %d times", found, err, len(*delays))
+			}
+			if tt.failure != nil && (!strings.Contains(err.Error(), tt.cache+"/"+narinfoFile) || strings.Contains(err.Error(), "hunter2") || strings.Contains(err.Error(), "s1gnature")) {
+				t.Errorf("the error is %v", err)
+			}
+			if !slices.Equal(handler.seen, tt.seen) {
+				t.Errorf("after the redirect arrived %q, want %q", handler.seen, tt.seen)
+			}
+		})
+	}
+}
+
+func TestLookupStopsWhenCancelledWhileItWaitsForASlot(t *testing.T) {
+	server := fakeCache(t, respond(http.StatusOK, helloNarinfo))
+	client, _ := clientWithoutWaits("")
+	cache := open(t, client, server.URL)
+	for range maxParallelRequests {
+		client.slots <- struct{}{}
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	_, found, err := cache.Lookup(ctx, storePath(t, baseName))
+
+	if found || !errors.Is(err, context.Canceled) || !strings.Contains(err.Error(), narinfoFile+" in "+server.URL) {
+		t.Errorf("Lookup gave found %v and the error %v", found, err)
+	}
+}
+
+func TestClientLimitsParallelRequests(t *testing.T) {
+	const lookups = 2 * maxParallelRequests
+	var (
+		mu             sync.Mutex
+		inFlight, peak int
+	)
+	arrived := make(chan struct{}, lookups)
+	release := make(chan struct{})
+	server := fakeCache(t, func(w http.ResponseWriter, _ *http.Request) {
+		mu.Lock()
+		inFlight++
+		peak = max(peak, inFlight)
+		mu.Unlock()
+		arrived <- struct{}{}
+		<-release
+		mu.Lock()
+		inFlight--
+		mu.Unlock()
+		w.WriteHeader(http.StatusNotFound)
+	})
+	client, _ := clientWithoutWaits("")
+	caches := []*Cache{open(t, client, server.URL+"/a"), open(t, client, server.URL+"/b")}
+	path := storePath(t, baseName)
+
+	var done sync.WaitGroup
+	for i := range lookups {
+		done.Go(func() {
+			if _, found, err := caches[i%len(caches)].Lookup(t.Context(), path); found || err != nil {
+				t.Errorf("Lookup gave found %v and the error %v", found, err)
+			}
+		})
+	}
+	for range maxParallelRequests {
+		<-arrived
+	}
+	// Without a limit the other lookups could still be on their way, and the peak would not show them.
+	if waiting := len(client.slots); waiting != maxParallelRequests {
+		t.Errorf("the client holds %d slots while the server holds %d requests", waiting, maxParallelRequests)
+	}
+	for range lookups - maxParallelRequests {
+		release <- struct{}{}
+		<-arrived
+	}
+	close(release)
+	done.Wait()
+
+	mu.Lock()
+	defer mu.Unlock()
+	if peak != maxParallelRequests {
+		t.Errorf("the server saw %d requests at once, want %d", peak, maxParallelRequests)
+	}
+}
