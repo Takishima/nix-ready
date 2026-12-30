@@ -97,15 +97,15 @@ As short as it can be.
 
 These come from the design. A change that breaks one needs the design changed first.
 
-- **The engine never prints.** Only the command layer writes output, parses flags, reads the environment or exits. The engine returns values, errors and events.
+- **The engine never prints.** Only the command layer writes output, parses flags, reads the environment or exits. The engine returns values, errors and events. What the engine needs from the environment or from Nix's settings, such as a proxy or the store directory, the command layer hands in as a value.
 - **Work that can block takes a context.** Network calls, child processes, sleeps, polls and retries stop when it is cancelled. Parsers and local file calls take none.
 - **Nothing reads CI variables.** The tool behaves the same on every CI host.
 - **No configuration file yet.** Settings are flags and environment variables until the design decides.
 - **Every shortcut has a fallback.** Markers fall back to polling, and the Cachix daemon to `nix copy`.
-- **What the tool cannot find out is an error, never a miss.** A timeout or a server error is not "not ready". For `check`, exit code 1 means only "not ready".
+- **What the tool cannot find out is an error, never a miss.** A timeout or a server error is not "not ready". For `check`, exit code 1 means only "not ready". For `wait`, it means only that the time limit passed with paths still missing.
 - **Lookups do not go through Nix.** The tool uses its own HTTP client, so a lookup leaves no [remembered miss](https://nix.dev/manual/nix/latest/command-ref/conf-file.html#conf-narinfo-cache-negative-ttl) behind.
 - **Cost grows with what is missing,** not with the size of the closure. Remember what was found, ask only for what is missing, and limit parallel requests.
-- **Stay inside the scope.** Not a binary cache, a CI system or a scheduler. Fetching stays with Nix. Evaluation and building stay with nix-eval-jobs and nix-fast-build. No public Go API and no loadable plugins.
+- **Stay inside the scope.** Not a binary cache, a CI system or a scheduler. Fetching stays with Nix. Evaluation, building and a job's own upload stay with nix-eval-jobs and nix-fast-build. No public Go API and no loadable plugins.
 - **Upstream first.** A fix in an existing tool comes before new code here.
 
 ## Build and test
