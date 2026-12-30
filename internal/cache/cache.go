@@ -22,7 +22,7 @@ import (
 const (
 	cacheInfoFile = "nix-cache-info"
 	// Nix's default for http-connections.
-	maxParallelRequests = 25
+	MaxParallelRequests = 25
 	maxFileSize         = 4 << 20
 )
 
@@ -60,7 +60,7 @@ func NewClient(netrcFile string) *Client {
 		transport:   &http.Transport{IdleConnTimeout: idleTimeout},
 		timeout:     requestTimeout,
 		credentials: parseNetrc(string(netrc)),
-		slots:       make(chan struct{}, maxParallelRequests),
+		slots:       make(chan struct{}, MaxParallelRequests),
 		sleep:       sleep,
 	}
 }
