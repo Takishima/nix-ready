@@ -32,6 +32,13 @@ No dead or commented-out code, no unused binding, no setting at its default. No 
 - Unit tests for logic. A NixOS VM test for a command or service that runs Nix or reads a real cache.
 - A test fails without the change it covers.
 
+## Plain words, and few of them
+
+This holds for code comments, commit messages and pull request descriptions.
+
+- **Plain language.** Short sentences and common words. Call a thing by the name the code gives it.
+- **Concise.** Say each thing once, and cut every word the reader does not need.
+
 ## Commits and pull requests say why, in one short paragraph
 
 - **Header.** Conventional Commits, imperative, 72 characters or fewer. A pull request's title is such a header.
