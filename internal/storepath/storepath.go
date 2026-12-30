@@ -63,6 +63,11 @@ func (p Path) String() string {
 	return StoreDir + "/" + p.baseName
 }
 
+// Clone gives the path memory of its own, apart from the text it was parsed from.
+func (p Path) Clone() Path {
+	return Path{strings.Clone(p.baseName)}
+}
+
 func checkBaseName(baseName string) error {
 	hash, name, found := strings.Cut(baseName, "-")
 	if !found {
