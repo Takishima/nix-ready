@@ -21,6 +21,9 @@ jobs:
             runner: ubuntu-latest
           - system: aarch64-linux
             runner: ubuntu-24.04-arm
+            # No KVM here, and four VMs that boot at once in software can pass
+            # the test driver's limit.
+            build-limit: --max-jobs 2
     name: upstream-head (${{ matrix.system }})
     runs-on: ${{ matrix.runner }}
     steps:
@@ -32,4 +35,4 @@ jobs:
 
       # The override lasts for this run: with it, Nix writes no lock file.
       - name: Check the flake with nix-fast-build at upstream's head
-        run: nix flake check -L --override-input nix-fast-build-upstream github:Mic92/nix-fast-build
+        run: nix flake check -L ${{ matrix.build-limit }} --override-input nix-fast-build-upstream github:Mic92/nix-fast-build
