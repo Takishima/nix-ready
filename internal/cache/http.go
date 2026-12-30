@@ -14,9 +14,10 @@ const (
 	maxAttempts     = 5
 	firstRetryDelay = 100 * time.Millisecond
 	requestTimeout  = time.Minute
+	maxRedirects    = 10
 	// As in http.DefaultTransport.
-	idleTimeout  = 90 * time.Second
-	maxRedirects = 10
+	idleTimeout        = 90 * time.Second
+	maxIdleConnections = 100
 )
 
 var (

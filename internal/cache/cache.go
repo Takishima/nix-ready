@@ -57,7 +57,12 @@ func NewClient(netrcFile string) *Client {
 	netrc, _ := os.ReadFile(netrcFile)
 	return &Client{
 		// http.DefaultTransport would take a proxy from the environment.
-		transport:   &http.Transport{IdleConnTimeout: idleTimeout},
+		transport: &http.Transport{
+			IdleConnTimeout: idleTimeout,
+			MaxIdleConns:    maxIdleConnections,
+			// Go keeps two for a host, and would open a new one for most requests of a walk.
+			MaxIdleConnsPerHost: MaxParallelRequests,
+		},
 		timeout:     requestTimeout,
 		credentials: parseNetrc(string(netrc)),
 		slots:       make(chan struct{}, MaxParallelRequests),

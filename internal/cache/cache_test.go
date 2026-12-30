@@ -19,6 +19,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/andybalholm/brotli"
@@ -840,4 +841,83 @@ func TestClientLimitsParallelRequests(t *testing.T) {
 	if peak != MaxParallelRequests {
 		t.Errorf("the server saw %d requests at once, want %d", peak, MaxParallelRequests)
 	}
+}
+
+// pipes hands each connection that a client dials to a server. Inside a synctest bubble,
+// a goroutine that waits on such a connection counts as blocked, as one on a socket does not.
+type pipes chan net.Conn
+
+func (p pipes) Accept() (net.Conn, error) {
+	connection, open := <-p
+	if !open {
+		return nil, net.ErrClosed
+	}
+	return connection, nil
+}
+
+func (p pipes) Close() error {
+	close(p)
+	return nil
+}
+
+func (p pipes) Addr() net.Addr { return &net.UnixAddr{} }
+
+func (p pipes) dial(context.Context, string, string) (net.Conn, error) {
+	client, server := net.Pipe()
+	p <- server
+	return client, nil
+}
+
+func TestClientKeepsIdleConnections(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var dialled, connected atomic.Int32
+		answer := make(chan struct{})
+		server := &http.Server{
+			Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if strings.HasSuffix(r.URL.Path, narinfoFile) {
+					<-answer
+				}
+				io.WriteString(w, storeDirLine)
+			}),
+			ConnState: func(_ net.Conn, state http.ConnState) {
+				switch state {
+				case http.StateNew:
+					dialled.Add(1)
+					connected.Add(1)
+				case http.StateClosed:
+					connected.Add(-1)
+				}
+			},
+		}
+		network := make(pipes)
+		go server.Serve(network)
+		defer server.Close()
+		client, _ := clientWithoutWaits("")
+		client.transport.DialContext = network.dial
+
+		cache := open(t, client, "http://cache.example")
+		for range 3 {
+			var lookups sync.WaitGroup
+			for range MaxParallelRequests {
+				lookups.Go(func() { cache.Lookup(t.Context(), storePath(t, baseName)) })
+			}
+			synctest.Wait()
+			for range MaxParallelRequests {
+				answer <- struct{}{}
+			}
+			lookups.Wait()
+			synctest.Wait()
+		}
+		if dialled.Load() != MaxParallelRequests {
+			t.Errorf("the client dialled %d times for three rounds of %d lookups at once, want %d", dialled.Load(), MaxParallelRequests, MaxParallelRequests)
+		}
+
+		for host := range maxIdleConnections {
+			open(t, client, fmt.Sprintf("http://cache%d.example", host))
+		}
+		synctest.Wait()
+		if connected.Load() != maxIdleConnections {
+			t.Errorf("the client keeps %d connections after it asked %d hosts, want %d", connected.Load(), 1+maxIdleConnections, maxIdleConnections)
+		}
+	})
 }
