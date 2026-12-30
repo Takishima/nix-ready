@@ -776,7 +776,7 @@ func TestLookupStopsWhenCancelledWhileItWaitsForASlot(t *testing.T) {
 	server := fakeCache(t, respond(http.StatusOK, helloNarinfo))
 	client, _ := clientWithoutWaits("")
 	cache := open(t, client, server.URL)
-	for range maxParallelRequests {
+	for range MaxParallelRequests {
 		client.slots <- struct{}{}
 	}
 	ctx, cancel := context.WithCancel(t.Context())
@@ -790,7 +790,7 @@ func TestLookupStopsWhenCancelledWhileItWaitsForASlot(t *testing.T) {
 }
 
 func TestClientLimitsParallelRequests(t *testing.T) {
-	const lookups = 2 * maxParallelRequests
+	const lookups = 2 * MaxParallelRequests
 	var (
 		mu             sync.Mutex
 		inFlight, peak int
@@ -821,14 +821,14 @@ func TestClientLimitsParallelRequests(t *testing.T) {
 			}
 		})
 	}
-	for range maxParallelRequests {
+	for range MaxParallelRequests {
 		<-arrived
 	}
 	// Without a limit the other lookups could still be on their way, and the peak would not show them.
-	if waiting := len(client.slots); waiting != maxParallelRequests {
-		t.Errorf("the client holds %d slots while the server holds %d requests", waiting, maxParallelRequests)
+	if waiting := len(client.slots); waiting != MaxParallelRequests {
+		t.Errorf("the client holds %d slots while the server holds %d requests", waiting, MaxParallelRequests)
 	}
-	for range lookups - maxParallelRequests {
+	for range lookups - MaxParallelRequests {
 		release <- struct{}{}
 		<-arrived
 	}
@@ -837,7 +837,7 @@ func TestClientLimitsParallelRequests(t *testing.T) {
 
 	mu.Lock()
 	defer mu.Unlock()
-	if peak != maxParallelRequests {
-		t.Errorf("the server saw %d requests at once, want %d", peak, maxParallelRequests)
+	if peak != MaxParallelRequests {
+		t.Errorf("the server saw %d requests at once, want %d", peak, MaxParallelRequests)
 	}
 }
