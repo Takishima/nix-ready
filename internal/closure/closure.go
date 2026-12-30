@@ -1,0 +1,148 @@
+// Package closure finds the paths of a closure that no cache in a list holds, as Nix's substitution goal would:
+// https://github.com/NixOS/nix/blob/f9d3391f588f2b77a7b57d692d082b464d60cf91/src/libstore/build/store-object-substitution-goal.cc
+package closure
+
+import (
+	"context"
+	"errors"
+	"slices"
+	"strings"
+	"sync"
+
+	"github.com/Takishima/nix-ready/internal/cache"
+	"github.com/Takishima/nix-ready/internal/storepath"
+)
+
+// Walker remembers the paths that a cache holds, so a later Walk asks only for the rest.
+type Walker struct {
+	client      *cache.Client
+	addresses   []string
+	outputsOnly bool
+	// A cache that no walk could open yet is nil.
+	caches  []*cache.Cache
+	reached map[string]struct{}
+	toAsk   []storepath.Path
+}
+
+type Result struct {
+	// No cache holds these. What they reference is unknown until they appear.
+	MissingSoFar []storepath.Path
+	// A cache failed for these, and no other cache holds them.
+	Unknown []Failure
+}
+
+type Failure struct {
+	Path storepath.Path
+	Err  error
+}
+
+type answer struct {
+	path       storepath.Path
+	held       bool
+	references []storepath.Path
+	failure    error
+}
+
+// NewWalker takes the caches in the order to ask them. With outputsOnly it follows no reference.
+func NewWalker(client *cache.Client, addresses []string, roots []storepath.Path, outputsOnly bool) *Walker {
+	walker := &Walker{
+		client:      client,
+		addresses:   addresses,
+		outputsOnly: outputsOnly,
+		caches:      make([]*cache.Cache, len(addresses)),
+		reached:     make(map[string]struct{}),
+	}
+	walker.reach(roots)
+	return walker
+}
+
+// Walk asks for the paths that no earlier walk found, and for what the ones it finds reference.
+func (w *Walker) Walk(ctx context.Context) (Result, error) {
+	notOpen := w.openCaches(ctx)
+
+	var result Result
+	answers := make(chan answer)
+	asking := 0
+	for {
+		for asking < cache.MaxParallelRequests && len(w.toAsk) > 0 && ctx.Err() == nil {
+			last := len(w.toAsk) - 1
+			path := w.toAsk[last]
+			w.toAsk = w.toAsk[:last]
+			asking++
+			go func() { answers <- w.ask(ctx, path, notOpen) }()
+		}
+		if asking == 0 {
+			break
+		}
+		answer := <-answers
+		asking--
+		switch {
+		case answer.failure != nil:
+			result.Unknown = append(result.Unknown, Failure{answer.path, answer.failure})
+		case !answer.held:
+			result.MissingSoFar = append(result.MissingSoFar, answer.path)
+		case !w.outputsOnly:
+			w.reach(answer.references)
+		}
+	}
+
+	for _, failure := range result.Unknown {
+		w.toAsk = append(w.toAsk, failure.Path)
+	}
+	w.toAsk = append(w.toAsk, result.MissingSoFar...)
+	if err := ctx.Err(); err != nil {
+		return Result{}, err
+	}
+	slices.SortFunc(result.MissingSoFar, byBaseName)
+	slices.SortFunc(result.Unknown, func(a, b Failure) int { return byBaseName(a.Path, b.Path) })
+	return result, nil
+}
+
+// reach queues each path that no walk has reached before, so every path is asked for once.
+func (w *Walker) reach(paths []storepath.Path) {
+	for _, path := range paths {
+		if _, reached := w.reached[path.BaseName()]; reached {
+			continue
+		}
+		// A path cut from a narinfo would keep that whole file in memory.
+		path = path.Clone()
+		w.reached[path.BaseName()] = struct{}{}
+		w.toAsk = append(w.toAsk, path)
+	}
+}
+
+// openCaches tries all caches that are not open at once, as Nix opens its substituters.
+func (w *Walker) openCaches(ctx context.Context) []error {
+	failures := make([]error, len(w.addresses))
+	var opening sync.WaitGroup
+	for i, address := range w.addresses {
+		if w.caches[i] == nil {
+			opening.Go(func() { w.caches[i], failures[i] = w.client.Open(ctx, address) })
+		}
+	}
+	opening.Wait()
+	return failures
+}
+
+// ask stops at the first cache that holds path. Unlike Nix, it counts a cache that is not open as failed.
+func (w *Walker) ask(ctx context.Context, path storepath.Path, notOpen []error) answer {
+	var failures []error
+	for i, opened := range w.caches {
+		if opened == nil {
+			failures = append(failures, notOpen[i])
+			continue
+		}
+		info, found, err := opened.Lookup(ctx, path)
+		switch {
+		case err != nil:
+			failures = append(failures, err)
+		case found:
+			return answer{path: path, held: true, references: info.References}
+		}
+	}
+	return answer{path: path, failure: errors.Join(failures...)}
+}
+
+func byBaseName(a, b storepath.Path) int {
+	return strings.Compare(a.BaseName(), b.BaseName())
+}
