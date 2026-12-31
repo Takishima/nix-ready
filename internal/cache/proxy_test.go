@@ -82,38 +82,11 @@ func join(client net.Conn, address string) {
 	client.Close()
 }
 
-func startProxy(t *testing.T, through *fakeProxy) string {
+func startProxy(t *testing.T, through http.Handler) string {
 	t.Helper()
 	server := httptest.NewServer(through)
 	t.Cleanup(server.Close)
 	return server.Listener.Addr().String()
-}
-
-func listen(t *testing.T) net.Listener {
-	t.Helper()
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { listener.Close() })
-	return listener
-}
-
-// hangingUp is a proxy that closes each connection at once. A closed port would not do:
-// another test may be given it.
-func hangingUp(t *testing.T) string {
-	t.Helper()
-	listener := listen(t)
-	go func() {
-		for {
-			client, err := listener.Accept()
-			if err != nil {
-				return
-			}
-			client.Close()
-		}
-	}()
-	return listener.Addr().String()
 }
 
 func clientThrough(t *testing.T, proxies proxy.Variables) (*Client, *[]time.Duration) {
@@ -173,7 +146,11 @@ func TestLookupAsksAnHTTPSCacheThroughATunnel(t *testing.T) {
 
 func TestLookupAsksThroughASOCKS5Proxy(t *testing.T) {
 	server := fakeCache(t, respond(200, helloNarinfo))
-	listener := listen(t)
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { listener.Close() })
 	asked := make(chan string, 1)
 	go func() {
 		client, err := listener.Accept()
@@ -241,8 +218,8 @@ func TestARedirectIsAskedThroughTheProxyOfItsOwnHost(t *testing.T) {
 
 func TestAProxyThatFailsIsAnErrorThatNamesIt(t *testing.T) {
 	for name, test := range map[string]struct{ cache, proxy string }{
-		"a lost connection, for a cache over HTTP":  {"http://cache.example.org", hangingUp(t)},
-		"a lost connection, for a cache over HTTPS": {"https://cache.example.org", hangingUp(t)},
+		"a lost connection, for a cache over HTTP":  {"http://cache.example.org", startProxy(t, http.HandlerFunc(hangUp))},
+		"a lost connection, for a cache over HTTPS": {"https://cache.example.org", startProxy(t, http.HandlerFunc(hangUp))},
 		"a tunnel that the proxy refuses":           {"https://cache.example.org", startProxy(t, &fakeProxy{refuseTunnels: true})},
 	} {
 		t.Run(name, func(t *testing.T) {
