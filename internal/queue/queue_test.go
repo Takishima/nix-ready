@@ -3,6 +3,7 @@ package queue
 import (
 	"errors"
 	"fmt"
+	"io/fs"
 	"maps"
 	"os"
 	"path/filepath"
@@ -122,17 +123,25 @@ func (d *writingDisk) rename(from, to string) error {
 	return d.osDisk.rename(from, to)
 }
 
-// unreadableDisk fails to open one file, as a process does that has no file handle left.
+// unreadableDisk fails to open one file and to read the entry of another, as a disk does
+// that cannot read a block.
 type unreadableDisk struct {
 	osDisk
-	file string
+	noOpen, noEntry string
 }
 
 func (d unreadableDisk) open(name string) (*os.File, error) {
-	if name == d.file {
+	if name == d.noOpen {
 		return nil, errFault
 	}
 	return d.osDisk.open(name)
+}
+
+func (d unreadableDisk) lstat(name string) (fs.FileInfo, error) {
+	if name == d.noEntry {
+		return nil, errFault
+	}
+	return d.osDisk.lstat(name)
 }
 
 func newFolders(t *testing.T) string {
@@ -648,7 +657,7 @@ func TestClaimLeavesInFlightARecordThatItCouldNotReadAgain(t *testing.T) {
 	folder := newFolders(t)
 	q := New(folder, nixStore)
 	add(t, q, app)
-	q.disk = unreadableDisk{file: filepath.Join(folder, inflight, app+recordSuffix)}
+	q.disk = unreadableDisk{noOpen: filepath.Join(folder, inflight, app+recordSuffix)}
 
 	claimNone(t, q, 1, errFault.Error(), "")
 	if held, want := onDisk(t, folder), records(inflight, app); !maps.Equal(held, want) {
@@ -659,6 +668,29 @@ func TestClaimLeavesInFlightARecordThatItCouldNotReadAgain(t *testing.T) {
 		t.Fatal(err)
 	}
 	claim(t, restarted, app, "")
+}
+
+func TestClaimLeavesAPathWhenItCannotTellWhetherItIsInFlight(t *testing.T) {
+	folder := newFolders(t)
+	q := New(folder, nixStore)
+	add(t, q, app)
+	claim(t, q, app)
+	add(t, q, app)
+	q.disk = unreadableDisk{noEntry: filepath.Join(folder, inflight, app+recordSuffix)}
+
+	claimNone(t, q, 1, errFault.Error(), "")
+	if held, want := onDisk(t, folder), records(inflight, app, inbox, app); !maps.Equal(held, want) {
+		t.Errorf("the folders hold %q, want %q", held, want)
+	}
+}
+
+func TestClaimGoesOnPastARecordWhoseTimeItCannotRead(t *testing.T) {
+	folder := newFolders(t)
+	q := New(folder, nixStore)
+	add(t, q, app, lib)
+	q.disk = unreadableDisk{noEntry: filepath.Join(folder, inbox, lib+recordSuffix)}
+
+	claim(t, q, lib, app, "")
 }
 
 func TestClaimCountsTheRecordsItLeaves(t *testing.T) {
@@ -864,6 +896,7 @@ func TestReplayGivesUpWhatIsNotARegularFile(t *testing.T) {
 	}{
 		{name: "a link to a record", make: func(name string) error { return os.Symlink(elsewhere, name) }},
 		{name: "a named pipe", make: func(name string) error { return syscall.Mkfifo(name, 0o644) }},
+		{name: "a socket", make: func(name string) error { return syscall.Mknod(name, syscall.S_IFSOCK|0o644, 0) }},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -894,7 +927,8 @@ func TestReplayLeavesInFlightARecordThatItCouldNotRead(t *testing.T) {
 	q := New(folder, nixStore)
 	add(t, q, app, lib)
 	claim(t, q, app, lib)
-	q.disk = unreadableDisk{file: filepath.Join(folder, inflight, app+recordSuffix)}
+	file := filepath.Join(folder, inflight, app+recordSuffix)
+	q.disk = unreadableDisk{noOpen: file, noEntry: file}
 
 	if err := q.Replay(); !errors.Is(err, errFault) {
 		t.Errorf("Replay = %v, want %v", err, errFault)

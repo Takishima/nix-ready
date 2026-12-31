@@ -56,10 +56,11 @@ type Queue struct {
 }
 
 // disk has every call that changes a file or a folder, so that a test can stop between two of
-// them, and the call that opens a record, so that a test can make a read fail.
+// them, and the two that read a record or its entry, so that a test can make them fail.
 type disk interface {
 	create(name string) (file, error)
 	open(name string) (*os.File, error)
+	lstat(name string) (fs.FileInfo, error)
 	rename(from, to string) error
 	remove(name string) error
 	syncFolder(folder string) error
@@ -90,6 +91,10 @@ func (osDisk) create(name string) (file, error) {
 // open follows no link, and does not wait for the writer of a named pipe.
 func (osDisk) open(name string) (*os.File, error) {
 	return os.OpenFile(name, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+}
+
+func (osDisk) lstat(name string) (fs.FileInfo, error) {
+	return os.Lstat(name)
 }
 
 func (osDisk) rename(from, to string) error {
@@ -156,10 +161,14 @@ func (q *Queue) Claim() (storepath.Path, bool, error) {
 		for len(q.waiting) > 0 {
 			name := q.waiting[0]
 			q.waiting = q.waiting[1:]
-			if q.isInFlight(name) {
+			inFlight, err := q.isInFlight(name)
+			if inFlight {
 				continue
 			}
-			path, err := q.move(name)
+			var path storepath.Path
+			if err == nil {
+				path, err = q.move(name)
+			}
 			if err == nil {
 				return path, true, nil
 			}
@@ -176,7 +185,7 @@ func (q *Queue) Claim() (storepath.Path, bool, error) {
 			return storepath.Path{}, false, nil
 		}
 		var err error
-		if q.waiting, err = oldestFirst(q.in(inbox, "")); err != nil {
+		if q.waiting, err = q.oldestFirst(q.in(inbox, "")); err != nil {
 			return storepath.Path{}, false, err
 		}
 	}
@@ -236,9 +245,12 @@ func (q *Queue) Replay() error {
 
 // A second record for a path waits in inbox/ until the first is done, so that Claim
 // returns no path twice at a time.
-func (q *Queue) isInFlight(name string) bool {
-	_, err := os.Lstat(q.in(inflight, name))
-	return err == nil
+func (q *Queue) isInFlight(name string) (bool, error) {
+	_, err := q.disk.lstat(q.in(inflight, name))
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	return err == nil, err
 }
 
 // move reads a record where it waits, so that one it cannot read stays there, for a
@@ -336,18 +348,17 @@ func recordNames(folder string) ([]string, error) {
 }
 
 // oldestFirst orders by the time a record was written, which a rename keeps.
-func oldestFirst(folder string) ([]string, error) {
+func (q *Queue) oldestFirst(folder string) ([]string, error) {
 	names, err := recordNames(folder)
 	if err != nil {
 		return nil, err
 	}
 	written := make(map[string]time.Time, len(names))
 	for _, name := range names {
-		info, err := os.Lstat(filepath.Join(folder, name))
-		if err != nil {
-			return nil, err
+		// A record whose time cannot be read goes first, and move finds out what else fails.
+		if info, err := q.disk.lstat(filepath.Join(folder, name)); err == nil {
+			written[name] = info.ModTime()
 		}
-		written[name] = info.ModTime()
 	}
 	slices.SortStableFunc(names, func(a, b string) int { return written[a].Compare(written[b]) })
 	return names, nil
@@ -356,11 +367,11 @@ func oldestFirst(folder string) ([]string, error) {
 // readStart reads one byte more than a record may have, so that parse can tell a larger file.
 func (q *Queue) readStart(name string) ([]byte, error) {
 	opened, err := q.disk.open(name)
-	if errors.Is(err, syscall.ELOOP) {
-		// The name is a link, which open does not follow.
-		return nil, notARecord{err}
-	}
 	if err != nil {
+		// What cannot be opened may be a link or a socket, which is no record.
+		if info, statErr := q.disk.lstat(name); statErr == nil && !info.Mode().IsRegular() {
+			return nil, notARecord{err}
+		}
 		return nil, err
 	}
 	defer opened.Close()
