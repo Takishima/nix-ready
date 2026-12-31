@@ -9,12 +9,14 @@ import (
 	"github.com/Takishima/nix-ready/internal/cache"
 	"github.com/Takishima/nix-ready/internal/closure"
 	"github.com/Takishima/nix-ready/internal/input"
+	"github.com/Takishima/nix-ready/internal/proxy"
 	"github.com/Takishima/nix-ready/internal/storepath"
 )
 
 type Request struct {
 	StoreDir  storepath.Dir
 	NetrcFile string
+	Proxies   proxy.Variables
 	// A relative path in Paths or MayBeMissing starts here.
 	WorkingDir string
 	Caches     []string
@@ -55,7 +57,7 @@ func Run(ctx context.Context, request Request) (Report, error) {
 		return Report{}, errors.New("no cache to ask")
 	}
 
-	client := cache.NewClient(dir, request.NetrcFile)
+	client := cache.NewClient(dir, request.NetrcFile, request.Proxies)
 	walked, err := closure.NewWalker(client, request.Caches, paths, request.OutputsOnly).Walk(ctx)
 	if err != nil {
 		return Report{}, err
