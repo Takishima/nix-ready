@@ -72,7 +72,7 @@ func NewClient(storeDir storepath.Dir, netrcFile string, proxies proxy.Variables
 			// Go's own error for a tunnel that the proxy refuses is the text that the proxy sent.
 			OnProxyConnectResponse: func(_ context.Context, _ *url.URL, _ *http.Request, answer *http.Response) error {
 				if answer.StatusCode != http.StatusOK {
-					return fmt.Errorf("HTTP status %d for the tunnel", answer.StatusCode)
+					return tunnelRefused(answer.StatusCode)
 				}
 				return nil
 			},

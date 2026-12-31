@@ -30,6 +30,12 @@ var (
 
 type transient struct{ error }
 
+type tunnelRefused int
+
+func (status tunnelRefused) Error() string {
+	return fmt.Sprintf("HTTP status %d for the tunnel", int(status))
+}
+
 func (c *Client) overHTTP(cache *url.URL) fetcher {
 	return func(ctx context.Context, file string) ([]byte, answer, error) {
 		address := cache.JoinPath(file)
@@ -76,7 +82,7 @@ func (c *Client) get(ctx context.Context, address *url.URL) ([]byte, answer, err
 	}
 	content, err := readWhole(response.Body)
 	if err != nil {
-		return nil, 0, transientUnlessFinal(failure(err))
+		return nil, 0, transientUnlessFinal(failure(inOwnWords(err)))
 	}
 	// Nix does not ask again for an answer that it cannot decode.
 	if content, err = decode(content, response.Header.Values("Content-Encoding")); err != nil {
@@ -99,7 +105,11 @@ func (c *Client) follow(ctx context.Context, first *url.URL) (*http.Response, er
 		c.authorize(request, first)
 		response, err := c.transport.RoundTrip(request)
 		if err != nil {
-			return nil, c.namingTheProxy(address, err)
+			err = c.namingTheProxy(address, inOwnWords(err))
+			if redirects > 0 {
+				err = fmt.Errorf("after a redirect: %w", err)
+			}
+			return nil, err
 		}
 		// curl follows the Location of any status from 300 to 399.
 		location := response.Header.Get("Location")
@@ -120,8 +130,6 @@ func (c *Client) follow(ctx context.Context, first *url.URL) (*http.Response, er
 	}
 }
 
-// The transport's error names the address it dialled, which is no cache that the user gave.
-// A url.Error passes on whether its cause is a timeout, which fmt.Errorf would hide.
 func (c *Client) namingTheProxy(address *url.URL, err error) error {
 	if through, _ := c.proxies.For(address); through != nil {
 		return &url.Error{Op: "through the proxy", URL: through.Host, Err: err}
@@ -155,15 +163,12 @@ func mayPassLater(status int) bool {
 // Like Nix, it tries a lost connection again, and neither a timeout nor a redirect it does not follow.
 // Unlike Nix, it does not try a proxy variable again that it cannot use.
 func transientUnlessFinal(err error) error {
-	var timeout interface{ Timeout() bool }
 	var unusable *proxy.VariableError
-	final := []error{context.Canceled, errTooManyRedirects, errBadRedirect, errRedirectWithLogin, errTooLarge}
+	final := []error{context.Canceled, context.DeadlineExceeded, errTimedOut, errTooManyRedirects, errBadRedirect, errRedirectWithLogin, errTooLarge}
 	switch {
 	case slices.ContainsFunc(final, func(target error) bool { return errors.Is(err, target) }):
 		return err
 	case errors.As(err, &unusable):
-		return err
-	case errors.As(err, &timeout) && timeout.Timeout():
 		return err
 	}
 	return transient{err}
