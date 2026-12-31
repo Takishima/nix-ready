@@ -6,9 +6,13 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/Takishima/nix-ready/internal/storepath"
 )
 
 const (
+	nixStore storepath.Dir = "/nix/store"
+
 	hash       = "0123456789abcdfghijklmnpqrsvwxyz"
 	self       = hash + "-hello-2.12.1"
 	dependency = "zyxwvsrqpnmlkjihgfdcba9876543210-glibc-2.40"
@@ -31,7 +35,7 @@ type parsed struct {
 }
 
 func describe(info Info) parsed {
-	described := parsed{storePath: info.StorePath.String(), url: info.URL}
+	described := parsed{storePath: nixStore.Join(info.StorePath), url: info.URL}
 	for _, reference := range info.References {
 		described.references = append(described.references, reference.BaseName())
 	}
@@ -81,7 +85,7 @@ func TestParseSamples(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			info, err := Parse(string(text))
+			info, err := Parse(nixStore, string(text))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -195,7 +199,7 @@ func TestParse(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			info, err := Parse(tt.text)
+			info, err := Parse(nixStore, tt.text)
 			switch {
 			case tt.wantErr == "" && err != nil:
 				t.Errorf("error = %v, want none", err)
@@ -212,10 +216,31 @@ func TestParse(t *testing.T) {
 	}
 }
 
+func TestParseWithAnotherStoreDirectory(t *testing.T) {
+	const otherStore storepath.Dir = "/gnu/store"
+	inOtherStore := strings.Replace(required, "/nix/store/", "/gnu/store/", 1)
+
+	info, err := Parse(otherStore, inOtherStore)
+	if err != nil || info.StorePath.BaseName() != self {
+		t.Errorf("a StorePath in %s: got %q and the error %v", otherStore, info.StorePath.BaseName(), err)
+	}
+	wantErr := `line 1: StorePath: "/nix/store/` + self + `" is not a store path: it is not in /gnu/store`
+	if _, err := Parse(otherStore, required); err == nil || err.Error() != wantErr {
+		t.Errorf("a StorePath in /nix/store: error = %v, want %q", err, wantErr)
+	}
+
+	// Nix writes the paths of a store at the root with two slashes.
+	atTheRoot := strings.Replace(required, "/nix/store/", "//", 1)
+	info, err = Parse("/", atTheRoot)
+	if err != nil || info.StorePath.BaseName() != self {
+		t.Errorf("a StorePath at the root: got %q and the error %v", info.StorePath.BaseName(), err)
+	}
+}
+
 func TestCompressionMethods(t *testing.T) {
 	methods := []string{"none", "br", "bzip2", "compress", "grzip", "gzip", "lrzip", "lz4", "lzip", "lzma", "lzop", "xz", "zstd"}
 	for _, method := range methods {
-		info, err := Parse(required + "Compression: " + method + "\n")
+		info, err := Parse(nixStore, required+"Compression: "+method+"\n")
 		if err != nil {
 			t.Errorf("Compression %q: error = %v, want none", method, err)
 		} else if got := describe(info); !reflect.DeepEqual(got, requiredOnly) {

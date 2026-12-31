@@ -9,8 +9,6 @@ import (
 	"unicode/utf8"
 )
 
-const StoreDir = "/nix/store"
-
 const (
 	hashLen       = 32
 	nix32Alphabet = "0123456789abcdfghijklmnpqrsvwxyz"
@@ -18,15 +16,18 @@ const (
 	nameAlphabet  = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+-._?="
 )
 
+// Dir is a store directory as Nix holds it: an absolute, clean path.
+type Dir string
+
 type Path struct {
 	baseName string
 }
 
-// Parse takes a path in full, /nix/store/<hash>-<name>, and nothing below it.
-func Parse(path string) (Path, error) {
-	inStore, found := strings.CutPrefix(path, StoreDir+"/")
+// Parse takes a path in full, <dir>/<hash>-<name>, and nothing below it.
+func (d Dir) Parse(path string) (Path, error) {
+	inStore, found := strings.CutPrefix(path, d.withSlash())
 	if !found {
-		return Path{}, fmt.Errorf("%q is not a store path: it is not in %s", path, StoreDir)
+		return Path{}, fmt.Errorf("%q is not a store path: it is not in %s", path, d)
 	}
 	baseName, below, isBelow := strings.Cut(inStore, "/")
 	if err := checkBaseName(baseName); err != nil {
@@ -36,6 +37,15 @@ func Parse(path string) (Path, error) {
 		return Path{}, fmt.Errorf("%q is not a store path: %q follows the name", path, "/"+below)
 	}
 	return Path{baseName}, nil
+}
+
+func (d Dir) Join(p Path) string {
+	return d.withSlash() + p.baseName
+}
+
+// Of all clean directories, only the root ends in a slash already.
+func (d Dir) withSlash() string {
+	return strings.TrimSuffix(string(d), "/") + "/"
 }
 
 func ParseBaseName(baseName string) (Path, error) {
@@ -57,10 +67,6 @@ func (p Path) Name() string {
 
 func (p Path) BaseName() string {
 	return p.baseName
-}
-
-func (p Path) String() string {
-	return StoreDir + "/" + p.baseName
 }
 
 // Clone gives the path memory of its own, apart from the text it was parsed from.

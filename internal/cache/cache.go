@@ -29,6 +29,7 @@ const (
 var errTooLarge = fmt.Errorf("the file is larger than %d bytes", maxFileSize)
 
 type Client struct {
+	storeDir    storepath.Dir
 	transport   *http.Transport
 	timeout     time.Duration
 	credentials []netrcEntry
@@ -53,9 +54,10 @@ const (
 )
 
 // NewClient goes without credentials when it cannot read the netrc file, as curl does.
-func NewClient(netrcFile string) *Client {
+func NewClient(storeDir storepath.Dir, netrcFile string) *Client {
 	netrc, _ := os.ReadFile(netrcFile)
 	return &Client{
+		storeDir: storeDir,
 		// http.DefaultTransport would take a proxy from the environment.
 		transport: &http.Transport{
 			IdleConnTimeout: idleTimeout,
@@ -102,7 +104,7 @@ func (c *Client) Open(ctx context.Context, address string) (*Cache, error) {
 	case answer == missing && location.Scheme != "file":
 		return nil, fmt.Errorf("%s has no %s, so it is not a binary cache", cache.address, cacheInfoFile)
 	}
-	if err := checkStoreDir(string(cacheInfo)); err != nil {
+	if err := checkStoreDir(string(cacheInfo), c.storeDir); err != nil {
 		return nil, fmt.Errorf("%s: %w", cache.address, err)
 	}
 	return cache, nil
@@ -116,7 +118,7 @@ func (c *Cache) Lookup(ctx context.Context, path storepath.Path) (narinfo.Info, 
 	if err != nil || answer != found {
 		return narinfo.Info{}, false, err
 	}
-	info, err := narinfo.Parse(string(text))
+	info, err := narinfo.Parse(c.client.storeDir, string(text))
 	if err != nil {
 		return narinfo.Info{}, false, fmt.Errorf("%s in %s: %w", file, c.address, err)
 	}
@@ -166,14 +168,14 @@ func readWhole(file io.Reader) ([]byte, error) {
 	return content, err
 }
 
-func checkStoreDir(cacheInfo string) error {
+func checkStoreDir(cacheInfo string, want storepath.Dir) error {
 	for line := range strings.SplitSeq(cacheInfo, "\n") {
 		name, value, found := strings.Cut(line, ":")
 		if !found || name != "StoreDir" {
 			continue
 		}
-		if storeDir := strings.Trim(value, " \t\r\n"); storeDir != storepath.StoreDir {
-			return fmt.Errorf("it is for the store directory %q, not %q", storeDir, storepath.StoreDir)
+		if storeDir := strings.Trim(value, " \t\r\n"); storeDir != string(want) {
+			return fmt.Errorf("it is for the store directory %q, not %q", storeDir, want)
 		}
 	}
 	return nil

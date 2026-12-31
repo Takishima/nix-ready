@@ -125,7 +125,7 @@ func zstdFrame(content string, windowLog int) string {
 }
 
 func clientWithoutWaits(netrcFile string) (*Client, *[]time.Duration) {
-	client := NewClient(netrcFile)
+	client := NewClient("/nix/store", netrcFile)
 	var delays []time.Duration
 	client.sleep = func(_ context.Context, delay time.Duration) error {
 		delays = append(delays, delay)
@@ -448,6 +448,29 @@ func TestFolderCache(t *testing.T) {
 	})
 }
 
+func TestClientWithAnotherStoreDirectory(t *testing.T) {
+	const inNixStore, inOtherStore = "0000000000000000000000000000000n", "0000000000000000000000000000000s"
+	client := NewClient("/gnu/store", "")
+	folder, forNixStore := t.TempDir(), t.TempDir()
+	writeFile(t, folder, cacheInfoFile, "StoreDir: /gnu/store\n")
+	writeFile(t, folder, inOtherStore+".narinfo", "StorePath: /gnu/store/"+inOtherStore+"-hello-2.12.1\n"+narinfoRest)
+	writeFile(t, folder, inNixStore+".narinfo", "StorePath: /nix/store/"+inNixStore+"-hello-2.12.1\n"+narinfoRest)
+	writeFile(t, forNixStore, cacheInfoFile, storeDirLine)
+	cache := open(t, client, "file://"+folder)
+
+	if _, found, err := cache.Lookup(t.Context(), storePath(t, inOtherStore+"-hello-2.12.1")); !found || err != nil {
+		t.Errorf("a narinfo for /gnu/store: Lookup gave found %v and the error %v", found, err)
+	}
+	_, found, err := cache.Lookup(t.Context(), storePath(t, inNixStore+"-hello-2.12.1"))
+	if found || err == nil || !strings.Contains(err.Error(), "it is not in /gnu/store") {
+		t.Errorf("a narinfo for /nix/store: Lookup gave found %v and the error %v", found, err)
+	}
+	_, err = client.Open(t.Context(), "file://"+forNixStore)
+	if err == nil || !strings.Contains(err.Error(), `"/nix/store", not "/gnu/store"`) {
+		t.Errorf("a cache for /nix/store: Open gave the error %v", err)
+	}
+}
+
 // Go picks between a free slot and a cancelled context at random, so one try shows nothing.
 func TestFolderCacheStopsWhenCancelled(t *testing.T) {
 	const absent = "zyxwvsrqpnmlkjihgfdcba9876543210-glibc-2.40"
@@ -603,7 +626,7 @@ func TestLookupStopsWhenCancelledBetweenAttempts(t *testing.T) {
 		requests.Add(1)
 		w.WriteHeader(http.StatusServiceUnavailable)
 	})
-	client := NewClient("")
+	client := NewClient("/nix/store", "")
 	var stopped error
 	client.sleep = func(ctx context.Context, delay time.Duration) error {
 		cancel()
