@@ -323,6 +323,56 @@ func TestOpenReadsCacheInfo(t *testing.T) {
 	}
 }
 
+func TestOpenReadsThePriority(t *testing.T) {
+	tests := []struct {
+		name      string
+		cacheInfo string
+		query     string
+		priority  int
+		failure   string
+	}{
+		{name: "no line", cacheInfo: storeDirLine},
+		{name: "a line", cacheInfo: storeDirLine + "Priority: 40\n", priority: 40},
+		{name: "text after the number", cacheInfo: "Priority: 40 as cache.nixos.org\n", priority: 40},
+		{name: "a sign", cacheInfo: "Priority: -5\r\n", priority: -5},
+		{name: "a sign after the number", cacheInfo: "Priority: 40-50\n", priority: 40},
+		{name: "two lines", cacheInfo: "Priority: 40\nPriority: +30\n", priority: 30},
+		{name: "another case", cacheInfo: "priority: 40\n"},
+		{name: "a blank before the name", cacheInfo: " Priority: 40\n"},
+		{name: "no colon", cacheInfo: "Priority\n"},
+		{name: "no number", cacheInfo: "Priority: high\n", failure: `its Priority "high"`},
+		{name: "two signs", cacheInfo: "Priority: +-5\n", failure: `its Priority "+-5"`},
+		{name: "an empty line", cacheInfo: "Priority:\n", failure: `its Priority ""`},
+		{name: "more than 32 bits", cacheInfo: "Priority: 2147483648\n", failure: `its Priority "2147483648"`},
+		{name: "in the address", cacheInfo: storeDirLine, query: "?priority=5", priority: 5},
+		{name: "in the address and in a line", cacheInfo: "Priority: 40\n", query: "?priority=%2d5", priority: -5},
+		{name: "twice in the address", cacheInfo: storeDirLine, query: "?priority=5&priority=15", priority: 5},
+		{name: "another case in the address", cacheInfo: "Priority: 40\n", query: "?Priority=5", priority: 40},
+		{name: "text after the number in the address", cacheInfo: storeDirLine, query: "?priority=5x", failure: `the priority "5x" in the address`},
+		{name: "empty in the address", cacheInfo: storeDirLine, query: "?priority=", failure: `the priority "" in the address`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server := httptest.NewServer(respond(200, tt.cacheInfo))
+			t.Cleanup(server.Close)
+			client, _ := clientWithoutWaits("")
+
+			cache, err := client.Open(t.Context(), server.URL+tt.query)
+
+			switch {
+			case tt.failure != "":
+				if err == nil || !strings.Contains(err.Error(), tt.failure) || !strings.Contains(err.Error(), server.URL) {
+					t.Errorf("Open gave the error %v, want one that names %q and the cache", err, tt.failure)
+				}
+			case err != nil:
+				t.Errorf("Open gave the error %v", err)
+			case cache.Priority() != tt.priority:
+				t.Errorf("the priority is %d, want %d", cache.Priority(), tt.priority)
+			}
+		})
+	}
+}
+
 func TestOpenAsksBelowThePathOfTheAddress(t *testing.T) {
 	for _, suffix := range []string{"/prefix", "/prefix/", "/prefix?priority=5", "/prefix?"} {
 		t.Run(suffix, func(t *testing.T) {

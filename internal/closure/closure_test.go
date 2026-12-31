@@ -177,6 +177,46 @@ func TestAMissingDependency(t *testing.T) {
 	fake.wasAsked(t, cacheInfoFile, narinfoFile(app), narinfoFile(lib), narinfoFile(glibc))
 }
 
+func TestCachesAreAskedInTheOrderOfNix(t *testing.T) {
+	tests := []struct {
+		name             string
+		firstCacheInfo   string
+		secondCacheInfo  string
+		secondIsAskedFor bool
+	}{
+		{name: "the lower priority first", firstCacheInfo: "Priority: 20\n", secondCacheInfo: "Priority: 10\n", secondIsAskedFor: true},
+		{name: "no priority before any above zero", firstCacheInfo: "Priority: 10\n", secondCacheInfo: cacheInfo, secondIsAskedFor: true},
+		{name: "the order given at one priority", firstCacheInfo: "Priority: 10\n", secondCacheInfo: "Priority: 10\n"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			first, second := newFakeCache(t), newFakeCache(t)
+			first.files[cacheInfoFile], second.files[cacheInfoFile] = tt.firstCacheInfo, tt.secondCacheInfo
+			first.hold(app)
+			second.hold(app)
+			walker := newWalker(t, false, []string{app}, first, second)
+
+			walk(t, walker, nil, nil)
+
+			asked, notAsked := first, second
+			if tt.secondIsAskedFor {
+				asked, notAsked = second, first
+			}
+			asked.wasAsked(t, cacheInfoFile, narinfoFile(app))
+			notAsked.wasAsked(t, cacheInfoFile)
+		})
+	}
+}
+
+func TestACacheGivenTwiceIsAskedOnce(t *testing.T) {
+	fake := newFakeCache(t)
+	walker := newWalker(t, false, []string{app}, fake, fake)
+
+	walk(t, walker, []string{app}, nil)
+
+	fake.wasAsked(t, cacheInfoFile, narinfoFile(app))
+}
+
 func TestALaterWalkAsksOnlyForWhatWasMissing(t *testing.T) {
 	public, private := newFakeCache(t), newFakeCache(t)
 	public.hold(glibc)
