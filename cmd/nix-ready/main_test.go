@@ -18,6 +18,7 @@ func TestRun(t *testing.T) {
 		{name: "help", args: []string{"--help"}, wantCode: 0, wantUsage: true},
 		{name: "no arguments", wantCode: 2, wantUsage: true},
 		{name: "unknown flag", args: []string{"--no-such-flag"}, wantCode: 2, wantUsage: true},
+		{name: "long flag with one dash", args: []string{"-version"}, wantCode: 2, wantUsage: true},
 		{name: "operand after version", args: []string{"--version", "extra"}, wantCode: 2, wantUsage: true},
 		{name: "operand before version", args: []string{"extra", "--version"}, wantCode: 2, wantUsage: true},
 	}

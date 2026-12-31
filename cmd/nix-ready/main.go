@@ -3,10 +3,11 @@ package main
 
 import (
 	"errors"
-	"flag"
 	"fmt"
 	"io"
 	"os"
+
+	"github.com/spf13/pflag"
 )
 
 // version is replaced at build time.
@@ -17,14 +18,18 @@ func main() {
 }
 
 func run(args []string, stdout, stderr io.Writer) int {
-	flags := flag.NewFlagSet("nix-ready", flag.ContinueOnError)
-	flags.SetOutput(stderr)
+	flags := pflag.NewFlagSet("nix-ready", pflag.ContinueOnError)
+	flags.Usage = func() {
+		_, _ = fmt.Fprintf(stderr, "Usage of nix-ready:\n%s", flags.FlagUsages())
+	}
 	showVersion := flags.Bool("version", false, "print the version and exit")
 
 	if err := flags.Parse(args); err != nil {
-		if errors.Is(err, flag.ErrHelp) {
+		if errors.Is(err, pflag.ErrHelp) {
 			return 0
 		}
+		_, _ = fmt.Fprintln(stderr, "nix-ready:", err)
+		flags.Usage()
 		return 2
 	}
 	if *showVersion && flags.NArg() == 0 {
