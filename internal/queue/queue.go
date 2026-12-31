@@ -50,7 +50,7 @@ type Queue struct {
 	disk     disk
 	// The records of the last listing of inbox/ that Claim has not tried yet, oldest first.
 	waiting []string
-	// The records of that listing that Claim had to leave in inbox/, and why the first.
+	// The records of that listing that Claim did not claim, and why the first.
 	left      int
 	leftFirst error
 }
@@ -132,7 +132,7 @@ func (q *Queue) Add(path storepath.Path) error {
 }
 
 // Claim moves the oldest record of inbox/ that it can read to inflight/. With false none is left
-// to try, and the error is about those that stay in inbox/: the caller waits before it asks again.
+// to try, and the error is about those it did not claim: the caller waits before it asks again.
 func (q *Queue) Claim() (storepath.Path, bool, error) {
 	for listed := false; ; listed = true {
 		for len(q.waiting) > 0 {
@@ -150,7 +150,7 @@ func (q *Queue) Claim() (storepath.Path, bool, error) {
 			}
 		}
 		if q.left > 0 {
-			err := fmt.Errorf("records left in %s: %d; the first: %w", q.in(inbox, ""), q.left, q.leftFirst)
+			err := fmt.Errorf("records not claimed in %s: %d; the first: %w", q.folder, q.left, q.leftFirst)
 			q.left, q.leftFirst = 0, nil
 			return storepath.Path{}, false, err
 		}
@@ -175,27 +175,25 @@ func (q *Queue) Fail(path storepath.Path) error {
 	return q.disk.rename(q.in(inflight, name), q.in(failed, name))
 }
 
-// Replay is for a publisher that starts: it returns to inbox/ what the last one left in
-// inflight/, and removes the temporary files of writers that died.
+// Replay is for a publisher that starts. It returns to inbox/ what the last one left in inflight/,
+// and removes the temporary files of writers that died. It goes on after an error.
 func (q *Queue) Replay() error {
 	names, err := recordNames(q.in(inflight, ""))
 	if err != nil {
 		return err
 	}
+	var errs []error
 	for _, name := range names {
-		// A record that waits for the same path is the newer one, so it takes the place of the other.
-		if err := q.disk.rename(q.in(inbox, name), q.in(inflight, name)); err != nil && !errors.Is(err, fs.ErrNotExist) {
-			return err
-		}
-		if err := q.disk.rename(q.in(inflight, name), q.in(inbox, name)); err != nil {
-			return err
+		// What waits for the same path is the same record, or one that this version cannot read.
+		if _, err := q.read(inflight, name); err != nil {
+			errs = append(errs, q.giveUp(name, err))
+		} else {
+			errs = append(errs, q.disk.rename(q.in(inflight, name), q.in(inbox, name)))
 		}
 	}
 
 	entries, err := os.ReadDir(q.in(inbox, ""))
-	if err != nil {
-		return err
-	}
+	errs = append(errs, err)
 	for _, entry := range entries {
 		if !strings.HasPrefix(entry.Name(), tempPrefix) {
 			continue
@@ -205,14 +203,12 @@ func (q *Queue) Replay() error {
 		case errors.Is(err, fs.ErrNotExist):
 			// Its writer has given it its name since the folder was read.
 		case err != nil:
-			return err
+			errs = append(errs, err)
 		case time.Since(info.ModTime()) > tempMaxAge:
-			if err := q.disk.remove(q.in(inbox, entry.Name())); err != nil {
-				return err
-			}
+			errs = append(errs, q.disk.remove(q.in(inbox, entry.Name())))
 		}
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 // A second record for a path waits in inbox/ until the first is done, so that Claim
@@ -234,9 +230,18 @@ func (q *Queue) move(name string) (storepath.Path, error) {
 	// A writer may have replaced the record since it was read. None reaches it in inflight/.
 	path, err := q.read(inflight, name)
 	if err != nil {
-		return storepath.Path{}, errors.Join(err, q.disk.rename(q.in(inflight, name), q.in(inbox, name)))
+		return storepath.Path{}, q.giveUp(name, err)
 	}
 	return path, nil
+}
+
+// giveUp is for a record in inflight/ that this version cannot read. No caller holds it, and in
+// inbox/ it could replace a record that a writer has added since.
+func (q *Queue) giveUp(name string, unread error) error {
+	if err := q.disk.rename(q.in(inflight, name), q.in(failed, name)); err != nil {
+		return errors.Join(unread, err)
+	}
+	return fmt.Errorf("%w, so it is in %s now", unread, q.in(failed, ""))
 }
 
 func (q *Queue) read(subfolder, name string) (storepath.Path, error) {
