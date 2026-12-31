@@ -6,7 +6,11 @@ import (
 	"testing"
 )
 
-const hash = "0123456789abcdfghijklmnpqrsvwxyz"
+const (
+	hash           = "0123456789abcdfghijklmnpqrsvwxyz"
+	nixStore   Dir = "/nix/store"
+	otherStore Dir = "/gnu/store"
+)
 
 func checkParsed(t *testing.T, got Path, err error, input, wantBaseName, wantErr string) {
 	t.Helper()
@@ -95,19 +99,42 @@ func TestParse(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := Parse(tt.path)
+			got, err := nixStore.Parse(tt.path)
+			checkParsed(t, got, err, tt.path, baseName, tt.wantErr)
+		})
+	}
+}
+
+func TestParseWithAnotherStoreDirectory(t *testing.T) {
+	const baseName = hash + "-hello-2.12.1"
+	tests := []struct {
+		name    string
+		dir     Dir
+		path    string
+		wantErr string
+	}{
+		{name: "store path", dir: otherStore, path: "/gnu/store/" + baseName},
+		{name: "path in /nix/store", dir: otherStore, path: "/nix/store/" + baseName, wantErr: "it is not in /gnu/store"},
+		{name: "path one directory up", dir: otherStore, path: "/gnu/" + baseName, wantErr: "it is not in /gnu/store"},
+		{name: "path one directory down", dir: otherStore, path: "/gnu/store/store/" + baseName, wantErr: `no "-" separates a hash from a name`},
+		{name: "store at the root", dir: "/", path: "/" + baseName},
+		{name: "path one directory down from the root", dir: "/", path: "/nix/" + baseName, wantErr: `no "-" separates a hash from a name`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := tt.dir.Parse(tt.path)
 			checkParsed(t, got, err, tt.path, baseName, tt.wantErr)
 		})
 	}
 }
 
 func TestPathParts(t *testing.T) {
-	path, err := Parse("/nix/store/" + hash + "-hello-2.12.1")
+	path, err := nixStore.Parse("/nix/store/" + hash + "-hello-2.12.1")
 	if err != nil {
 		t.Fatal(err)
 	}
-	got := []string{path.Hash(), path.Name(), path.BaseName(), path.String()}
-	want := []string{hash, "hello-2.12.1", hash + "-hello-2.12.1", "/nix/store/" + hash + "-hello-2.12.1"}
+	got := []string{path.Hash(), path.Name(), path.BaseName(), nixStore.Join(path), otherStore.Join(path), Dir("/").Join(path)}
+	want := []string{hash, "hello-2.12.1", hash + "-hello-2.12.1", "/nix/store/" + hash + "-hello-2.12.1", "/gnu/store/" + hash + "-hello-2.12.1", "/" + hash + "-hello-2.12.1"}
 	for i := range want {
 		if got[i] != want[i] {
 			t.Errorf("part %d = %q, want %q", i, got[i], want[i])

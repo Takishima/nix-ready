@@ -37,7 +37,7 @@ var compressionMethods = []string{
 
 // Parse accepts and refuses what Nix does, with one exception: it does not read
 // the hashes in NarHash, FileHash and CA, so a malformed one passes.
-func Parse(text string) (Info, error) {
+func Parse(storeDir storepath.Dir, text string) (Info, error) {
 	var (
 		info                                           Info
 		haveStorePath, haveNarHash, haveContentAddress bool
@@ -59,7 +59,7 @@ func Parse(text string) (Info, error) {
 		switch name {
 		case "StorePath":
 			// Nix cleans the path before it looks at it.
-			info.StorePath, err = storepath.Parse(path.Clean(value))
+			info.StorePath, err = storeDir.Parse(path.Clean(value))
 			haveStorePath = true
 		case "URL":
 			info.URL = value
