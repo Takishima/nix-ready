@@ -31,6 +31,7 @@ var errTooLarge = fmt.Errorf("the file is larger than %d bytes", maxFileSize)
 
 type Client struct {
 	storeDir    storepath.Dir
+	netrcFile   string
 	transport   *http.Transport
 	timeout     time.Duration
 	credentials []netrcEntry
@@ -59,7 +60,8 @@ const (
 func NewClient(storeDir storepath.Dir, netrcFile string) *Client {
 	netrc, _ := os.ReadFile(netrcFile)
 	return &Client{
-		storeDir: storeDir,
+		storeDir:  storeDir,
+		netrcFile: netrcFile,
 		// http.DefaultTransport would take a proxy from the environment.
 		transport: &http.Transport{
 			IdleConnTimeout: idleTimeout,
@@ -89,7 +91,7 @@ func (c *Client) Open(ctx context.Context, address string) (*Cache, error) {
 	cache := &Cache{client: c, address: location.String()}
 	switch {
 	case hasLogin:
-		return nil, fmt.Errorf("%s: a login in the address of a cache is not read", cache.address)
+		return nil, fmt.Errorf("%s: a login in the address of a cache is not read: it belongs in the netrc file %s", cache.address, c.netrcFile)
 	case (location.Scheme == "http" || location.Scheme == "https") && location.Hostname() != "":
 		cache.fetch = c.overHTTP(location)
 	case location.Scheme == "file" && location.Host == "" && filepath.IsAbs(location.Path):

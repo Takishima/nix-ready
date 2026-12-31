@@ -436,6 +436,17 @@ func TestOpenRefusesAnAddress(t *testing.T) {
 	}
 }
 
+func TestALoginInTheAddressPointsToTheNetrcFile(t *testing.T) {
+	netrcFile := filepath.Join(t.TempDir(), "netrc")
+	client, _ := clientWithoutWaits(netrcFile)
+
+	_, err := client.Open(t.Context(), "https://alice:s3cret@cache.example/")
+
+	if err == nil || !strings.Contains(err.Error(), "the netrc file "+netrcFile) {
+		t.Errorf("Open gave the error %v, want one that names %s", err, netrcFile)
+	}
+}
+
 func TestFolderCache(t *testing.T) {
 	const absent = "zyxwvsrqpnmlkjihgfdcba9876543210-glibc-2.40"
 	folder := t.TempDir()
