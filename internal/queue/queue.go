@@ -70,9 +70,16 @@ type file interface {
 	Sync() error
 }
 
-// refused is the error for a record that no later read accepts. Any other error of a read
-// says nothing about the record.
-type refused struct{ error }
+// notARecord is the error for a file that no nix-ready reads as a record. After any other
+// error of a read, the file stays where it is.
+type notARecord struct{ error }
+
+// otherVersion is the error for a record that another nix-ready may read.
+type otherVersion int
+
+func (v otherVersion) Error() string {
+	return fmt.Sprintf("it has version %d, and this nix-ready reads version %d alone", int(v), version)
+}
 
 type osDisk struct{}
 
@@ -187,7 +194,7 @@ func (q *Queue) Fail(path storepath.Path) error {
 }
 
 // Replay is for a publisher that starts. It returns to inbox/ what the last one left in inflight/,
-// gives up what it refuses, and removes dead writers' temporary files. It goes on after an error.
+// gives up what is no record, and removes dead writers' temporary files. It goes on after an error.
 func (q *Queue) Replay() error {
 	names, err := recordNames(q.in(inflight, ""))
 	if err != nil {
@@ -200,10 +207,10 @@ func (q *Queue) Replay() error {
 		case err == nil:
 			// What waits for the same path is the same record, or one that this version cannot read.
 			errs = append(errs, q.disk.rename(q.in(inflight, name), q.in(inbox, name)))
-		case errors.As(err, new(refused)):
+		case errors.As(err, new(notARecord)):
 			errs = append(errs, q.giveUp(name, err))
 		default:
-			// The record stays for the next Replay.
+			// The record stays for the next Replay, which may be another version's.
 			errs = append(errs, err)
 		}
 	}
@@ -245,14 +252,14 @@ func (q *Queue) move(name string) (storepath.Path, error) {
 	}
 	// A writer may have replaced the record since it was read. None reaches it in inflight/.
 	path, err := q.read(inflight, name)
-	if errors.As(err, new(refused)) {
+	if errors.As(err, new(notARecord)) {
 		return storepath.Path{}, q.giveUp(name, err)
 	}
-	// After a read that failed, the record stays in inflight/ for the next Replay.
+	// After any other error the record stays in inflight/ for the next Replay.
 	return path, err
 }
 
-// giveUp is for a record in inflight/ that this version refuses. No caller holds it, and in
+// giveUp is for a file in inflight/ that is no record. No caller holds it, and in
 // inbox/ it could replace a record that a writer has added since.
 func (q *Queue) giveUp(name string, unread error) error {
 	if err := q.disk.rename(q.in(inflight, name), q.in(failed, name)); err != nil {
@@ -267,10 +274,14 @@ func (q *Queue) read(subfolder, name string) (storepath.Path, error) {
 		return storepath.Path{}, err
 	}
 	path, err := q.parse(name, content)
-	if err != nil {
-		return storepath.Path{}, refused{fmt.Errorf("%s: %w", name, err)}
+	if err == nil {
+		return path, nil
 	}
-	return path, nil
+	err = fmt.Errorf("%s: %w", name, err)
+	if errors.As(err, new(otherVersion)) {
+		return storepath.Path{}, err
+	}
+	return storepath.Path{}, notARecord{err}
 }
 
 func (q *Queue) parse(name string, content []byte) (storepath.Path, error) {
@@ -284,7 +295,7 @@ func (q *Queue) parse(name string, content []byte) (storepath.Path, error) {
 		return storepath.Path{}, err
 	}
 	if versioned.Version != version {
-		return storepath.Path{}, fmt.Errorf("it has version %d, and this nix-ready reads version %d alone", versioned.Version, version)
+		return storepath.Path{}, otherVersion(versioned.Version)
 	}
 	var fields record
 	decoder := json.NewDecoder(bytes.NewReader(content))
@@ -347,7 +358,7 @@ func (q *Queue) readStart(name string) ([]byte, error) {
 	opened, err := q.disk.open(name)
 	if errors.Is(err, syscall.ELOOP) {
 		// The name is a link, which open does not follow.
-		return nil, refused{err}
+		return nil, notARecord{err}
 	}
 	if err != nil {
 		return nil, err
@@ -358,7 +369,7 @@ func (q *Queue) readStart(name string) ([]byte, error) {
 		return nil, err
 	}
 	if !info.Mode().IsRegular() {
-		return nil, refused{fmt.Errorf("%s is not a regular file", name)}
+		return nil, notARecord{fmt.Errorf("%s is not a regular file", name)}
 	}
 	return io.ReadAll(io.LimitReader(opened, maxRecordSize+1))
 }

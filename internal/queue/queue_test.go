@@ -22,6 +22,10 @@ const (
 	app  = "00000000000000000000000000000001-app"
 	lib  = "00000000000000000000000000000002-lib"
 	zlib = "00000000000000000000000000000003-zlib"
+
+	// What a nix-ready with another record format writes for app, and what no nix-ready writes.
+	later = `{"version":2,"path":"/nix/store/` + app + `"}`
+	half  = `{"vers`
 )
 
 var errFault = errors.New("the disk fails")
@@ -280,7 +284,6 @@ func claimAll(t *testing.T, q *Queue, atMost int) []string {
 
 func TestAProcessThatDiesLeavesEachRecordWholeInOneFolder(t *testing.T) {
 	appPath := storePath(t, app)
-	const later = `{"version":2,"path":"/nix/store/` + app + `"}`
 	tests := []struct {
 		name    string
 		arrange func(*testing.T, *Queue)
@@ -338,7 +341,7 @@ func TestAProcessThatDiesLeavesEachRecordWholeInOneFolder(t *testing.T) {
 			arrange: func(t *testing.T, q *Queue) {
 				add(t, q, app, lib, zlib)
 				claim(t, q, app, lib, zlib)
-				put(t, q.folder, inbox+"/"+tempPrefix+"dead", `{"vers`, 2*tempMaxAge)
+				put(t, q.folder, inbox+"/"+tempPrefix+"dead", half, 2*tempMaxAge)
 			},
 			act: func(q *Queue) error { return q.Replay() },
 			mayHold: []map[string]string{
@@ -349,9 +352,9 @@ func TestAProcessThatDiesLeavesEachRecordWholeInOneFolder(t *testing.T) {
 			},
 		},
 		{
-			name: "a restart with a record in flight that it cannot read",
+			name: "a restart with a file in flight that is no record",
 			arrange: func(t *testing.T, q *Queue) {
-				put(t, q.folder, inflight+"/"+app+recordSuffix, later, time.Hour)
+				put(t, q.folder, inflight+"/"+app+recordSuffix, half, time.Hour)
 				add(t, q, app)
 			},
 			act: func(q *Queue) error {
@@ -361,8 +364,8 @@ func TestAProcessThatDiesLeavesEachRecordWholeInOneFolder(t *testing.T) {
 				return nil
 			},
 			mayHold: []map[string]string{
-				{inflight + "/" + app + recordSuffix: later, inbox + "/" + app + recordSuffix: recordOf(app)},
-				{failed + "/" + app + recordSuffix: later, inbox + "/" + app + recordSuffix: recordOf(app)},
+				{inflight + "/" + app + recordSuffix: half, inbox + "/" + app + recordSuffix: recordOf(app)},
+				{failed + "/" + app + recordSuffix: half, inbox + "/" + app + recordSuffix: recordOf(app)},
 			},
 		},
 	}
@@ -390,8 +393,8 @@ func TestAProcessThatDiesLeavesEachRecordWholeInOneFolder(t *testing.T) {
 				slices.Sort(toUpload)
 				toUpload = slices.Compact(toUpload)
 				restarted := New(folder, nixStore)
-				// Replay reports a record that it gives up.
-				if err := restarted.Replay(); err != nil && held[inflight+"/"+app+recordSuffix] != later {
+				// Replay reports a file that it gives up.
+				if err := restarted.Replay(); err != nil && held[inflight+"/"+app+recordSuffix] != half {
 					t.Fatal(err)
 				}
 				if claimed := claimAll(t, restarted, len(toUpload)); !slices.Equal(claimed, toUpload) {
@@ -587,7 +590,6 @@ func TestClaimLeavesWhatIsNotARegularFile(t *testing.T) {
 }
 
 func TestClaimReadsAgainARecordThatAWriterMayHaveReplaced(t *testing.T) {
-	const later = `{"version":2,"path":"/nix/store/` + app + `"}`
 	file := app + recordSuffix
 	replacedBy := func(t *testing.T, content string, addAgain bool) (*Queue, string) {
 		folder := newFolders(t)
@@ -605,25 +607,36 @@ func TestClaimReadsAgainARecordThatAWriterMayHaveReplaced(t *testing.T) {
 		q.disk = &writingDisk{writes: writes}
 		return q, folder
 	}
-	givenUp := "it has version 2, and this nix-ready reads version 1 alone, so it is in "
+	givenUp := "unexpected end of JSON input, so it is in "
 
-	t.Run("by a record of a later version", func(t *testing.T) {
-		q, folder := replacedBy(t, later, false)
+	t.Run("by what is no record", func(t *testing.T) {
+		q, folder := replacedBy(t, half, false)
 		claimNone(t, q, 1, file+": ", givenUp+filepath.Join(folder, failed)+" now")
-		if held, want := onDisk(t, folder), map[string]string{failed + "/" + file: later}; !maps.Equal(held, want) {
+		if held, want := onDisk(t, folder), map[string]string{failed + "/" + file: half}; !maps.Equal(held, want) {
 			t.Errorf("the folders hold %q, want %q", held, want)
 		}
 		claim(t, q, "")
 	})
-	t.Run("by a record of a later version, and then the path is asked for again", func(t *testing.T) {
-		q, folder := replacedBy(t, later, true)
+	t.Run("by what is no record, and then the path is asked for again", func(t *testing.T) {
+		q, folder := replacedBy(t, half, true)
 		claimNone(t, q, 1, file+": ", givenUp)
 		want := records(inbox, app)
-		want[failed+"/"+file] = later
+		want[failed+"/"+file] = half
 		if held := onDisk(t, folder); !maps.Equal(held, want) {
 			t.Errorf("the folders hold %q, want %q", held, want)
 		}
 		claim(t, q, app, "")
+	})
+	t.Run("by a record of another version, which waits in inflight for a nix-ready that reads it", func(t *testing.T) {
+		q, folder := replacedBy(t, later, false)
+		claimNone(t, q, 1, file+": it has version 2, and this nix-ready reads version 1 alone", "")
+		add(t, New(folder, nixStore), app)
+		want := records(inbox, app)
+		want[inflight+"/"+file] = later
+		if held := onDisk(t, folder); !maps.Equal(held, want) {
+			t.Errorf("the folders hold %q, want %q", held, want)
+		}
+		claim(t, q, "")
 	})
 	t.Run("by the same record", func(t *testing.T) {
 		q, _ := replacedBy(t, recordOf(app), false)
@@ -711,7 +724,7 @@ func TestAddReplacesWhatItWouldNotWrite(t *testing.T) {
 		make func(t *testing.T, folder string)
 	}{
 		{name: "a record of a later version", make: func(t *testing.T, folder string) {
-			put(t, folder, name, `{"version":2,"path":"/nix/store/`+app+`"}`, time.Hour)
+			put(t, folder, name, later, time.Hour)
 		}},
 		{name: "a record of another store directory", make: func(t *testing.T, folder string) {
 			put(t, folder, name, `{"version":1,"path":"/gnu/store/`+app+`"}`+"\n", time.Hour)
@@ -796,7 +809,7 @@ func TestReplayPutsARecordThatItReadsOverOneThatItDoesNot(t *testing.T) {
 	q := New(folder, nixStore)
 	add(t, q, app)
 	claim(t, q, app)
-	put(t, folder, inbox+"/"+app+recordSuffix, `{"version":2,"path":"/nix/store/`+app+`"}`, 0)
+	put(t, folder, inbox+"/"+app+recordSuffix, later, 0)
 
 	restarted := New(folder, nixStore)
 	if err := restarted.Replay(); err != nil {
@@ -807,19 +820,34 @@ func TestReplayPutsARecordThatItReadsOverOneThatItDoesNot(t *testing.T) {
 	}
 }
 
-func TestReplayGivesUpARecordInFlightThatItCannotRead(t *testing.T) {
-	const later = `{"version":2,"path":"/nix/store/` + app + `"}`
+func TestReplayGivesUpAFileInFlightThatIsNoRecord(t *testing.T) {
 	folder := newFolders(t)
-	put(t, folder, inflight+"/"+app+recordSuffix, later, time.Hour)
+	put(t, folder, inflight+"/"+app+recordSuffix, half, time.Hour)
 	q := New(folder, nixStore)
 	add(t, q, app)
 
 	err := q.Replay()
-	if want := app + recordSuffix + ": it has version 2, and this nix-ready reads version 1 alone, so it is in " + filepath.Join(folder, failed) + " now"; err == nil || err.Error() != want {
+	if want := app + recordSuffix + ": unexpected end of JSON input, so it is in " + filepath.Join(folder, failed) + " now"; err == nil || err.Error() != want {
 		t.Errorf("Replay = %v, want %s", err, want)
 	}
 	want := records(inbox, app)
-	want[failed+"/"+app+recordSuffix] = later
+	want[failed+"/"+app+recordSuffix] = half
+	if held := onDisk(t, folder); !maps.Equal(held, want) {
+		t.Errorf("the folders hold %q, want %q", held, want)
+	}
+}
+
+func TestReplayLeavesInFlightARecordOfAnotherVersion(t *testing.T) {
+	folder := newFolders(t)
+	put(t, folder, inflight+"/"+app+recordSuffix, later, time.Hour)
+	put(t, folder, inflight+"/"+lib+recordSuffix, recordOf(lib), time.Hour)
+
+	err := New(folder, nixStore).Replay()
+	if want := app + recordSuffix + ": it has version 2, and this nix-ready reads version 1 alone"; err == nil || err.Error() != want {
+		t.Errorf("Replay = %v, want %s", err, want)
+	}
+	want := records(inbox, lib)
+	want[inflight+"/"+app+recordSuffix] = later
 	if held := onDisk(t, folder); !maps.Equal(held, want) {
 		t.Errorf("the folders hold %q, want %q", held, want)
 	}
@@ -890,7 +918,7 @@ func TestReplayGoesOnPastARecordThatItCannotMove(t *testing.T) {
 	if err := os.Mkdir(inTheWay, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	put(t, folder, inbox+"/"+tempPrefix+"dead", `{"vers`, 2*tempMaxAge)
+	put(t, folder, inbox+"/"+tempPrefix+"dead", half, 2*tempMaxAge)
 
 	err := New(folder, nixStore).Replay()
 	if err == nil || !strings.Contains(err.Error(), inTheWay) {
@@ -909,7 +937,7 @@ func TestReplayGoesOnPastARecordThatItCannotMove(t *testing.T) {
 
 func TestReplayRemovesTheTemporaryFilesOfDeadWritersOnly(t *testing.T) {
 	folder := newFolders(t)
-	put(t, folder, inbox+"/"+tempPrefix+"dead", `{"vers`, 2*tempMaxAge)
+	put(t, folder, inbox+"/"+tempPrefix+"dead", half, 2*tempMaxAge)
 	put(t, folder, inbox+"/"+tempPrefix+"alive", `{"vers`, tempMaxAge/2)
 	q := New(folder, nixStore)
 
