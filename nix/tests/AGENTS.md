@@ -7,7 +7,7 @@ NixOS VM tests. `default.nix` turns every other `*.nix` file in this directory i
 | `default.nix` | The harness: the wiring, and the settings every node gets |
 | `harness/jobs.nix` | The jobs a test builds inside the VM |
 | `smoke.nix` | Tests the harness itself. The one to copy |
-| `check.nix` | `nix-ready check` with the node's Nix and a cache that `nix copy` fills |
+| `check.nix` | `nix-ready check` with the node's Nix, a cache that `nix copy` fills, and a proxy |
 | `nix-fast-build-*.nix` | What nix-fast-build does today, one behaviour per file |
 | `nix-fast-build-fixed.patch` | The fix for SIGTERM that `default.nix` adds to upstream's build |
 
