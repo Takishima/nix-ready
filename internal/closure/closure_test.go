@@ -403,21 +403,24 @@ func TestTheLimitOnParallelRequestsHoldsAcrossCaches(t *testing.T) {
 		mu             sync.Mutex
 		inFlight, peak int
 	)
-	arrived := make(chan struct{}, lookups)
-	release := make(chan struct{})
-	hold := func(*http.Request) {
-		mu.Lock()
-		inFlight++
-		peak = max(peak, inFlight)
-		mu.Unlock()
-		arrived <- struct{}{}
-		<-release
-		mu.Lock()
-		inFlight--
-		mu.Unlock()
+	type gate struct{ arrived, release chan struct{} }
+	atFirst := gate{make(chan struct{}, lookups), make(chan struct{})}
+	atSecond := gate{make(chan struct{}, lookups), make(chan struct{})}
+	hold := func(at gate) func(*http.Request) {
+		return func(*http.Request) {
+			mu.Lock()
+			inFlight++
+			peak = max(peak, inFlight)
+			mu.Unlock()
+			at.arrived <- struct{}{}
+			<-at.release
+			mu.Lock()
+			inFlight--
+			mu.Unlock()
+		}
 	}
 	first, second := newFakeCache(t), newFakeCache(t)
-	first.before, second.before = hold, hold
+	first.before, second.before = hold(atFirst), hold(atSecond)
 	for _, root := range roots {
 		second.hold(root)
 	}
@@ -433,26 +436,37 @@ func TestTheLimitOnParallelRequestsHoldsAcrossCaches(t *testing.T) {
 			t.Errorf("Walk did not find %d paths and gave the error %v", unfound, err)
 		}
 	}()
-	seen := 0
+	seen, heldAtFirst := 0, 0
 	awaitLookup := func() {
 		select {
-		case <-arrived:
-			seen++
+		case <-atFirst.arrived:
+			heldAtFirst++
+		case <-atSecond.arrived:
 		case <-time.After(lookupWait):
 			cancel()
-			close(release)
+			close(atFirst.release)
+			close(atSecond.release)
 			<-ended
 			t.Fatalf("the caches saw %d of %d lookups, and then none for %v", seen, lookups, lookupWait)
 		}
+		seen++
 	}
 	for range cache.MaxParallelRequests {
 		awaitLookup()
 	}
 	for range lookups - cache.MaxParallelRequests {
-		release <- struct{}{}
+		// A path is asked for in the second cache only once the first has answered.
+		// Released from the second, the last lookups could wait on one held in the first.
+		if heldAtFirst > 0 {
+			heldAtFirst--
+			atFirst.release <- struct{}{}
+		} else {
+			atSecond.release <- struct{}{}
+		}
 		awaitLookup()
 	}
-	close(release)
+	close(atFirst.release)
+	close(atSecond.release)
 	<-ended
 
 	if peak != cache.MaxParallelRequests {
