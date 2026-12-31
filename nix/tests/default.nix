@@ -5,9 +5,12 @@
   testers,
   package,
   nix-fast-build-upstream,
-  nix-fast-build-fixed,
 }:
 let
+  nix-fast-build-fixed = nix-fast-build-upstream.overrideAttrs (old: {
+    patches = old.patches or [ ] ++ [ ./nix-fast-build-fixed.patch ];
+  });
+
   run =
     file:
     testers.runNixOSTest {

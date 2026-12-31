@@ -19,7 +19,7 @@ Nix code for `nix-ready`, except `flake.nix`, which stays at the repository root
 
 ## Keep builds pinned
 
-- Add no flake input where nixpkgs has the package. Each input is one more thing to update and to trust. The two nix-fast-build inputs are the exception: [the tests run upstream's own commits](tests/AGENTS.md#a-nix-fast-build-test-records-what-upstream-does-today), and nixpkgs has its releases only.
+- Add no flake input where nixpkgs has the package. Each input is one more thing to update and to trust. The nix-fast-build input is the exception: [the tests run upstream's own commits](tests/AGENTS.md#a-nix-fast-build-test-records-what-upstream-does-today), and nixpkgs has its releases only.
 - Take tools from this flake's lock, never from a bare `nixpkgs#<pkg>`. That resolves through the machine's [registry](https://nix.dev/manual/nix/latest/command-ref/new-cli/nix3-registry.html), so the version depends on the machine.
 
 ## Reuse before you write

@@ -1,0 +1,103 @@
+From db85ad21ecc213411274b5ccb3a8366f73141263 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 29 Dec 2026 17:07:18 +0000
+Subject: [PATCH] stop builds on SIGTERM like on Ctrl-C
+
+CI runners cancel a job with SIGTERM. Nothing handled it, so the
+default action ended nix-fast-build before any of the finally blocks
+that stop its children could run, and the nix build processes it had
+started kept building.
+
+Raise KeyboardInterrupt on SIGTERM as well, which takes the cleanup
+path that Ctrl-C already takes.
+---
+ nix_fast_build/__init__.py |  4 +++
+ tests/test_sigterm.py      | 54 ++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 58 insertions(+)
+ create mode 100644 tests/test_sigterm.py
+
+diff --git a/nix_fast_build/__init__.py b/nix_fast_build/__init__.py
+index f6b8761..828fc82 100644
+--- a/nix_fast_build/__init__.py
++++ b/nix_fast_build/__init__.py
+@@ -2,6 +2,7 @@ import asyncio
+ import json
+ import logging
+ import os
++import signal
+ import sys
+ from asyncio import Queue, TaskGroup
+ from collections import defaultdict
+@@ -333,6 +334,9 @@ async def async_main(args: list[str]) -> int:
+ 
+ 
+ def main() -> None:
++    # Handle SIGTERM (e.g. a cancelled CI job) like Ctrl-C: the default
++    # action would skip the cleanup that stops our child processes.
++    signal.signal(signal.SIGTERM, signal.default_int_handler)
+     try:
+         sys.exit(asyncio.run(async_main(sys.argv[1:])))
+     except KeyboardInterrupt as e:
+diff --git a/tests/test_sigterm.py b/tests/test_sigterm.py
+new file mode 100644
+index 0000000..260be5c
+--- /dev/null
++++ b/tests/test_sigterm.py
+@@ -0,0 +1,54 @@
++"""Regression test: SIGTERM must stop running builds like Ctrl-C does."""
++
++import json
++import signal
++import subprocess
++import sys
++from pathlib import Path
++
++from .command import Command
++
++
++def test_sigterm_stops_build(tmp_path: Path, command: Command, test_root: Path) -> None:
++    job = {
++        "attr": "hello",
++        "drvPath": "/nix/store/fake.drv",
++        "outputs": {"out": "/nix/store/fake"},
++    }
++    fake_eval = tmp_path / "nix-eval-jobs"
++    fake_eval.write_text(f"#!/usr/bin/env bash\necho '{json.dumps(job)}'\n")
++    fake_eval.chmod(0o755)
++    # nix stand-in whose build never finishes on its own.
++    fake_nix = tmp_path / "nix"
++    fake_nix.write_text(
++        """#!/usr/bin/env bash
++case " $* " in
++  *" config show "*) echo '{}' ;;
++  *" build "*) echo building; exec sleep 600 ;;
++esac
++"""
++    )
++    fake_nix.chmod(0o755)
++
++    proc = command.run(
++        [
++            sys.executable,
++            str(test_root.parent / "bin" / "nix-fast-build"),
++            "--nix",
++            str(fake_nix),
++            "--nix-eval-jobs",
++            str(fake_eval),
++            "--max-jobs",
++            "1",
++            "--no-nom",
++        ],
++        stdout=subprocess.PIPE,
++    )
++    assert proc.stdout is not None
++    assert proc.stdout.readline() == "building\n"
++
++    proc.send_signal(signal.SIGTERM)
++    # The build inherited our stdout, so EOF means it is gone as well. An
++    # orphaned build keeps the pipe open and this times out.
++    proc.communicate(timeout=10)
++    assert proc.returncode == 1
+-- 
+2.43.0
+
