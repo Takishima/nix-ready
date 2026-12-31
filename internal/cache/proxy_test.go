@@ -255,16 +255,19 @@ func TestATimeoutThroughAProxyIsNotTriedAgain(t *testing.T) {
 }
 
 func TestAProxyVariableThatCannotBeUsedIsNotTriedAgain(t *testing.T) {
-	value := "socks4://user:secret@127.0.0.1:1080"
-	client, delays := clientThrough(t, proxy.Variables{HTTP: proxy.Variable{Name: "http_proxy", Value: value}})
+	for _, value := range []string{"socks4://user:secret@127.0.0.1:1080", "http://user:secret@127.0.0.1:65536"} {
+		t.Run(value, func(t *testing.T) {
+			client, delays := clientThrough(t, proxy.Variables{HTTP: proxy.Variable{Name: "http_proxy", Value: value}})
 
-	_, err := client.Open(t.Context(), "http://cache.example.org")
+			_, err := client.Open(t.Context(), "http://cache.example.org")
 
-	var unusable *proxy.VariableError
-	if !errors.As(err, &unusable) || unusable.Name != "http_proxy" || strings.Contains(err.Error(), "secret") {
-		t.Errorf("Open gave the error %v, want one about http_proxy that leaves its value out", err)
-	}
-	if len(*delays) != 0 {
-		t.Errorf("Open tried again %d times", len(*delays))
+			var unusable *proxy.VariableError
+			if !errors.As(err, &unusable) || unusable.Name != "http_proxy" || strings.Contains(err.Error(), "secret") {
+				t.Errorf("Open gave the error %v, want one about http_proxy that leaves its value out", err)
+			}
+			if len(*delays) != 0 {
+				t.Errorf("Open tried again %d times", len(*delays))
+			}
+		})
 	}
 }
