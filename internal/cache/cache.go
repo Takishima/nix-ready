@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/Takishima/nix-ready/internal/narinfo"
+	"github.com/Takishima/nix-ready/internal/proxy"
 	"github.com/Takishima/nix-ready/internal/storepath"
 )
 
@@ -32,6 +33,7 @@ var errTooLarge = fmt.Errorf("the file is larger than %d bytes", maxFileSize)
 type Client struct {
 	storeDir    storepath.Dir
 	netrcFile   string
+	proxies     proxy.Variables
 	transport   *http.Transport
 	timeout     time.Duration
 	credentials []netrcEntry
@@ -57,13 +59,15 @@ const (
 )
 
 // NewClient goes without credentials when it cannot read the netrc file, as curl does.
-func NewClient(storeDir storepath.Dir, netrcFile string) *Client {
+func NewClient(storeDir storepath.Dir, netrcFile string, proxies proxy.Variables) *Client {
 	netrc, _ := os.ReadFile(netrcFile)
 	return &Client{
 		storeDir:  storeDir,
 		netrcFile: netrcFile,
-		// http.DefaultTransport would take a proxy from the environment.
+		proxies:   proxies,
+		// http.DefaultTransport would read the environment itself, and pick a proxy by Go's rules.
 		transport: &http.Transport{
+			Proxy:           func(request *http.Request) (*url.URL, error) { return proxies.For(request.URL) },
 			IdleConnTimeout: idleTimeout,
 			MaxIdleConns:    maxIdleConnections,
 			// Go keeps two for a host, and would open a new one for most requests of a walk.
