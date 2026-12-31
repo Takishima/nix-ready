@@ -8,6 +8,8 @@ import (
 	"net/url"
 	"slices"
 	"time"
+
+	"github.com/Takishima/nix-ready/internal/proxy"
 )
 
 const (
@@ -97,7 +99,7 @@ func (c *Client) follow(ctx context.Context, first *url.URL) (*http.Response, er
 		c.authorize(request, first)
 		response, err := c.transport.RoundTrip(request)
 		if err != nil {
-			return nil, err
+			return nil, c.namingTheProxy(address, err)
 		}
 		// curl follows the Location of any status from 300 to 399.
 		location := response.Header.Get("Location")
@@ -116,6 +118,15 @@ func (c *Client) follow(ctx context.Context, first *url.URL) (*http.Response, er
 		}
 		address = next
 	}
+}
+
+// The transport's error names the address it dialled, which is no cache that the user gave.
+// A url.Error passes on whether its cause is a timeout, which fmt.Errorf would hide.
+func (c *Client) namingTheProxy(address *url.URL, err error) error {
+	if through, _ := c.proxies.For(address); through != nil {
+		return &url.Error{Op: "through the proxy", URL: through.Host, Err: err}
+	}
+	return err
 }
 
 // authorize gives a request the login of its own host, as curl does, also after a redirect.
@@ -142,11 +153,15 @@ func mayPassLater(status int) bool {
 }
 
 // Like Nix, it tries a lost connection again, and neither a timeout nor a redirect it does not follow.
+// Unlike Nix, it does not try a proxy variable again that it cannot use.
 func transientUnlessFinal(err error) error {
 	var timeout interface{ Timeout() bool }
+	var unusable *proxy.VariableError
 	final := []error{context.Canceled, errTooManyRedirects, errBadRedirect, errRedirectWithLogin, errTooLarge}
 	switch {
 	case slices.ContainsFunc(final, func(target error) bool { return errors.Is(err, target) }):
+		return err
+	case errors.As(err, &unusable):
 		return err
 	case errors.As(err, &timeout) && timeout.Timeout():
 		return err
