@@ -1,10 +1,9 @@
 name: update-go-modules
 
 on:
-  schedule:
-    # Mondays, off the hour: GitHub delays runs that start on it.
-    - cron: "43 4 * * 1"
-  workflow_dispatch:
+  # Trial for pull request A5: a push to the session's branch starts it.
+  push:
+    branches: [claude/inspiring-thompson-c00et5]
 
 permissions:
   contents: read
@@ -12,9 +11,7 @@ permissions:
 jobs:
   update:
     runs-on: ubuntu-latest
-    # Holds DEPS_UPDATE_TOKEN, and admits only main. A pull request opened
-    # with the workflow's own token starts no check.
-    environment: deps-update
+    # Trial: no environment, so no token.
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -49,21 +46,9 @@ jobs:
             commit --all --file -
           echo changed=true >> "$GITHUB_OUTPUT"
 
-      # --force: the branch is this workflow's own, and each run starts from main.
-      - name: Push the branch, and open the pull request or update the open one
+      # Trial: in place of the step that pushes, which needs the token.
+      - name: Show what the push step would push
         if: steps.update.outputs.changed
-        env:
-          GH_TOKEN: ${{ secrets.DEPS_UPDATE_TOKEN }}
-          BRANCH: update/go-modules
         run: |
-          gh auth setup-git
-          git push --force origin "HEAD:refs/heads/$BRANCH"
-          pulls=repos/$GITHUB_REPOSITORY/pulls
-          body=$(git log -1 --format=%b)
-          open=$(gh api "$pulls?head=$GITHUB_REPOSITORY_OWNER:$BRANCH" --jq '.[].number')
-          if [ -n "$open" ]; then
-            gh api -X PATCH "$pulls/$open" -f body="$body"
-          else
-            gh api "$pulls" -f head="$BRANCH" -f base="$GITHUB_REF_NAME" \
-              -f title="$(git log -1 --format=%s)" -f body="$body"
-          fi
+          git log -1 --format='%an <%ae>%n%B'
+          git show --format= HEAD
