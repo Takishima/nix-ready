@@ -62,6 +62,12 @@ func fakeCache(t *testing.T, narinfos http.HandlerFunc) *httptest.Server {
 	return server
 }
 
+// hangUp closes the connection without an answer. A closed port would not do: another
+// test may be given it.
+func hangUp(http.ResponseWriter, *http.Request) {
+	panic(http.ErrAbortHandler)
+}
+
 func respond(status int, body string) http.HandlerFunc {
 	return func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(status)
@@ -598,12 +604,10 @@ func TestLookupGivesUpAfterTheLastAttempt(t *testing.T) {
 }
 
 func TestLookupTriesALostConnectionAgain(t *testing.T) {
-	server := fakeCache(t, respond(200, helloNarinfo))
+	server := fakeCache(t, hangUp)
 	client, delays := clientWithoutWaits("")
-	cache := open(t, client, server.URL)
-	server.Close()
 
-	_, found, err := cache.Lookup(t.Context(), storePath(t, baseName))
+	_, found, err := open(t, client, server.URL).Lookup(t.Context(), storePath(t, baseName))
 
 	if found || err == nil || len(*delays) != 4 {
 		t.Errorf("Lookup gave found %v and the error %v after %d more attempts, want 4", found, err, len(*delays))
@@ -629,10 +633,10 @@ func TestLookupStopsAfterTenRedirects(t *testing.T) {
 }
 
 func TestErrorNamesTheAddressAskedNotWhereARedirectLed(t *testing.T) {
-	refusing := httptest.NewServer(http.NotFoundHandler())
-	refusing.Close()
+	lost := httptest.NewServer(http.HandlerFunc(hangUp))
+	t.Cleanup(lost.Close)
 	server := fakeCache(t, func(w http.ResponseWriter, r *http.Request) {
-		http.Redirect(w, r, refusing.URL+"/bucket?X-Amz-Signature=s3cret", http.StatusFound)
+		http.Redirect(w, r, lost.URL+"/bucket?X-Amz-Signature=s3cret", http.StatusFound)
 	})
 	client, _ := clientWithoutWaits("")
 
