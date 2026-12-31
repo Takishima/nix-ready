@@ -3,6 +3,7 @@
 package closure
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"slices"
@@ -43,8 +44,10 @@ type answer struct {
 	failure    error
 }
 
-// NewWalker takes the caches in the order to ask them. With outputsOnly it follows no reference.
+// NewWalker takes the caches as Nix takes its substituters, and asks one that is given twice
+// once. With outputsOnly it follows no reference.
 func NewWalker(client *cache.Client, addresses []string, roots []storepath.Path, outputsOnly bool) *Walker {
+	addresses = withoutRepeats(addresses)
 	walker := &Walker{
 		client:      client,
 		addresses:   addresses,
@@ -58,7 +61,8 @@ func NewWalker(client *cache.Client, addresses []string, roots []storepath.Path,
 
 // Walk asks for the paths that no earlier walk found, and for what the ones it finds reference.
 func (w *Walker) Walk(ctx context.Context) (Result, error) {
-	notOpen := w.openCaches(ctx)
+	notOpen := errors.Join(w.openCaches(ctx)...)
+	open := w.inNixOrder()
 
 	var result Result
 	answers := make(chan answer)
@@ -69,7 +73,7 @@ func (w *Walker) Walk(ctx context.Context) (Result, error) {
 			path := w.toAsk[last]
 			w.toAsk = w.toAsk[:last]
 			asking++
-			go func() { answers <- w.ask(ctx, path, notOpen) }()
+			go func() { answers <- ask(ctx, path, open, notOpen) }()
 		}
 		if asking == 0 {
 			break
@@ -124,14 +128,18 @@ func (w *Walker) openCaches(ctx context.Context) []error {
 	return failures
 }
 
+// inNixOrder lists the open caches by priority, and those of one priority in the order given:
+// https://github.com/NixOS/nix/blob/f9d3391f588f2b77a7b57d692d082b464d60cf91/src/libstore/store-registration.cc#L117-L161
+func (w *Walker) inNixOrder() []*cache.Cache {
+	open := slices.DeleteFunc(slices.Clone(w.caches), func(opened *cache.Cache) bool { return opened == nil })
+	slices.SortStableFunc(open, func(a, b *cache.Cache) int { return cmp.Compare(a.Priority(), b.Priority()) })
+	return open
+}
+
 // ask stops at the first cache that holds path. Unlike Nix, it counts a cache that is not open as failed.
-func (w *Walker) ask(ctx context.Context, path storepath.Path, notOpen []error) answer {
-	var failures []error
-	for i, opened := range w.caches {
-		if opened == nil {
-			failures = append(failures, notOpen[i])
-			continue
-		}
+func ask(ctx context.Context, path storepath.Path, open []*cache.Cache, notOpen error) answer {
+	failures := []error{notOpen}
+	for _, opened := range open {
 		info, found, err := opened.Lookup(ctx, path)
 		switch {
 		case err != nil:
@@ -141,6 +149,16 @@ func (w *Walker) ask(ctx context.Context, path storepath.Path, notOpen []error) 
 		}
 	}
 	return answer{path: path, failure: errors.Join(failures...)}
+}
+
+func withoutRepeats(addresses []string) []string {
+	var once []string
+	for _, address := range addresses {
+		if !slices.Contains(once, address) {
+			once = append(once, address)
+		}
+	}
+	return once
 }
 
 func byBaseName(a, b storepath.Path) int {
