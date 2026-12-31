@@ -1,0 +1,69 @@
+name: update-go-modules
+
+on:
+  schedule:
+    # Mondays, off the hour: GitHub delays runs that start on it.
+    - cron: "43 4 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    # Holds DEPS_UPDATE_TOKEN, and admits only main. The workflow's own token
+    # may not open a pull request in this repository.
+    environment: deps-update
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+
+      - name: Update the Go modules, and vendorHash with them
+        id: update
+        # The dev shell has the Go that builds the package.
+        shell: nix develop -c bash -eo pipefail {0}
+        env:
+          # Or Go downloads the newer Go that a module asks for.
+          GOTOOLCHAIN: local
+        run: |
+          go list -m all > "$RUNNER_TEMP/before"
+          go get -u -t ./...
+          go mod tidy
+          nix run --inputs-from . nixpkgs#nix-update -- --flake --version=skip default
+          if git diff --quiet; then
+            exit
+          fi
+          {
+            echo "build(deps): update the Go modules"
+            echo
+            go list -m all | awk '
+              NR == FNR { before[$1] = $2; next }
+              before[$1] != $2 { print "- " $1, (before[$1] ? before[$1] : "new"), "=>", $2 }
+            ' "$RUNNER_TEMP/before" -
+          } | git -c user.name="github-actions[bot]" \
+            -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+            commit --all --file -
+          echo changed=true >> "$GITHUB_OUTPUT"
+
+      # --force: the branch is this workflow's own, and each run starts from main.
+      - name: Push the branch, and open the pull request or update the open one
+        if: steps.update.outputs.changed
+        env:
+          GH_TOKEN: ${{ secrets.DEPS_UPDATE_TOKEN }}
+          BRANCH: update/go-modules
+        run: |
+          gh auth setup-git
+          git push --force origin "HEAD:refs/heads/$BRANCH"
+          pulls=repos/$GITHUB_REPOSITORY/pulls
+          body=$(git log -1 --format=%b)
+          open=$(gh api "$pulls?head=$GITHUB_REPOSITORY_OWNER:$BRANCH" --jq '.[].number')
+          if [ -n "$open" ]; then
+            gh api -X PATCH "$pulls/$open" -f body="$body"
+          else
+            gh api "$pulls" -f head="$BRANCH" -f base="$GITHUB_REF_NAME" \
+              -f title="$(git log -1 --format=%s)" -f body="$body"
+          fi
