@@ -271,3 +271,14 @@ func TestAProxyVariableThatCannotBeUsedIsNotTriedAgain(t *testing.T) {
 		})
 	}
 }
+
+func TestATunnelThatTheProxyRefusesIsAnErrorWithItsStatusAlone(t *testing.T) {
+	refusing := startProxy(t, &fakeProxy{refuseTunnels: true})
+	client, _ := clientThrough(t, proxy.Variables{HTTPS: proxy.Variable{Name: "https_proxy", Value: refusing}})
+
+	_, err := client.Open(t.Context(), "https://cache.example.org")
+
+	if err == nil || !strings.Contains(err.Error(), "HTTP status 407 for the tunnel") || strings.Contains(err.Error(), "Proxy Authentication Required") {
+		t.Errorf("Open gave the error %v, want the status 407 without the text that the proxy sent", err)
+	}
+}

@@ -67,7 +67,14 @@ func NewClient(storeDir storepath.Dir, netrcFile string, proxies proxy.Variables
 		proxies:   proxies,
 		// http.DefaultTransport would read the environment itself, and pick a proxy by Go's rules.
 		transport: &http.Transport{
-			Proxy:           func(request *http.Request) (*url.URL, error) { return proxies.For(request.URL) },
+			Proxy: func(request *http.Request) (*url.URL, error) { return proxies.For(request.URL) },
+			// Go's own error for a tunnel that the proxy refuses is the text that the proxy sent.
+			OnProxyConnectResponse: func(_ context.Context, _ *url.URL, _ *http.Request, answer *http.Response) error {
+				if answer.StatusCode != http.StatusOK {
+					return fmt.Errorf("HTTP status %d for the tunnel", answer.StatusCode)
+				}
+				return nil
+			},
 			IdleConnTimeout: idleTimeout,
 			MaxIdleConns:    maxIdleConnections,
 			// Go keeps two for a host, and would open a new one for most requests of a walk.
