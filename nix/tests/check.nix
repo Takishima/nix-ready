@@ -1,5 +1,5 @@
-# nix-ready check, with the node's Nix, a cache that `nix copy` fills and a
-# result file that nix-fast-build writes.
+# nix-ready check, with the node's Nix, a cache that `nix copy` fills, a proxy
+# and a result file that nix-fast-build writes.
 {
   lib,
   jobs,
@@ -10,7 +10,23 @@
 {
   name = "check";
 
-  nodes.machine.nix.settings.substituters = lib.mkForce [ cache ];
+  nodes.machine = {
+    nix.settings.substituters = lib.mkForce [ cache ];
+
+    # The cache over HTTP. It answers a proxy alone, which adds Via to a request.
+    services.nginx = {
+      enable = true;
+      virtualHosts.localhost = {
+        root = lib.removePrefix "file://" cache;
+        extraConfig = ''if ($http_via = "") { return 403; }'';
+      };
+    };
+    services.tinyproxy.enable = true;
+
+    # The test starts the two: in software, a boot is close to the driver's limit.
+    systemd.services.nginx.wantedBy = lib.mkForce [ ];
+    systemd.services.tinyproxy.wantedBy = lib.mkForce [ ];
+  };
 
   testScript = ''
     import json
@@ -38,6 +54,17 @@
         assert status == 2 and out == "nix-ready: no cache to ask\n", out
         out = machine.succeed(f"{check} /tmp/result")
         assert out == "ready\n", out
+
+    with subtest("check asks a cache through the proxy of the environment, as Nix does"):
+        machine.succeed("systemctl start nginx tinyproxy")
+        machine.wait_for_open_port(80)
+        machine.wait_for_open_port(8888)
+        through_proxy = "http_proxy=http://127.0.0.1:8888"
+        status, out = machine.execute(f"{check} --cache http://localhost {dependent} 2>&1")
+        assert status == 2 and "http://localhost refuses to send nix-cache-info" in out, out
+        out = machine.succeed(f"{through_proxy} {check} --cache http://localhost {dependent}")
+        assert out == "ready\n", out
+        machine.succeed(f"{through_proxy} {nix} path-info --store http://localhost {dependent}")
 
     with subtest("check names a dependency whose narinfo is gone, and exits with 1"):
         narinfo = dependency.removeprefix("/nix/store/")[:32] + ".narinfo"
