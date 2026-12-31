@@ -25,6 +25,7 @@ import (
 	"github.com/andybalholm/brotli"
 	"github.com/klauspost/compress/zstd"
 
+	"github.com/Takishima/nix-ready/internal/proxy"
 	"github.com/Takishima/nix-ready/internal/storepath"
 )
 
@@ -125,7 +126,10 @@ func zstdFrame(content string, windowLog int) string {
 }
 
 func clientWithoutWaits(netrcFile string) (*Client, *[]time.Duration) {
-	client := NewClient("/nix/store", netrcFile)
+	return withoutWaits(NewClient("/nix/store", netrcFile, proxy.Variables{}))
+}
+
+func withoutWaits(client *Client) (*Client, *[]time.Duration) {
 	var delays []time.Duration
 	client.sleep = func(_ context.Context, delay time.Duration) error {
 		delays = append(delays, delay)
@@ -511,7 +515,7 @@ func TestFolderCache(t *testing.T) {
 
 func TestClientWithAnotherStoreDirectory(t *testing.T) {
 	const inNixStore, inOtherStore = "0000000000000000000000000000000n", "0000000000000000000000000000000s"
-	client := NewClient("/gnu/store", "")
+	client := NewClient("/gnu/store", "", proxy.Variables{})
 	folder, forNixStore := t.TempDir(), t.TempDir()
 	writeFile(t, folder, cacheInfoFile, "StoreDir: /gnu/store\n")
 	writeFile(t, folder, inOtherStore+".narinfo", "StorePath: /gnu/store/"+inOtherStore+"-hello-2.12.1\n"+narinfoRest)
@@ -687,7 +691,7 @@ func TestLookupStopsWhenCancelledBetweenAttempts(t *testing.T) {
 		requests.Add(1)
 		w.WriteHeader(http.StatusServiceUnavailable)
 	})
-	client := NewClient("/nix/store", "")
+	client := NewClient("/nix/store", "", proxy.Variables{})
 	var stopped error
 	client.sleep = func(ctx context.Context, delay time.Duration) error {
 		cancel()
