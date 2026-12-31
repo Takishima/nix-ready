@@ -72,7 +72,8 @@ var (
 func (v Variable) address() (*url.URL, error) {
 	unusable := func(problem string) (*url.URL, error) { return nil, &VariableError{v.Name, problem} }
 	scheme, rest := "http", v.Value
-	if found := schemeThenSlashes.FindStringSubmatch(rest); found != nil {
+	found := schemeThenSlashes.FindStringSubmatch(rest)
+	if found != nil {
 		scheme, rest = strings.ToLower(found[1]), rest[len(found[0]):]
 	}
 	authority, rest := upTo(rest, "/?#")
@@ -99,6 +100,17 @@ func (v Variable) address() (*url.URL, error) {
 	}
 
 	port := parsed.Port()
+	number, err := strconv.ParseUint(port, 10, 16)
+	switch {
+	// The transport would try such a port again, and wraps one above 2^32 around.
+	case port != "" && err != nil:
+		return unusable("has a port that is no number from 0 to 65535")
+	case port != "":
+		port = strconv.FormatUint(number, 10)
+	// Without a scheme, curl refuses a colon that no port follows.
+	case found == nil && strings.HasSuffix(host, ":"):
+		return unusable("has a port that is no number from 0 to 65535")
+	}
 	path, _ := upTo(rest, "?#")
 	switch scheme {
 	case "http":
