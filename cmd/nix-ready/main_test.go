@@ -14,7 +14,7 @@ import (
 func invoke(t *testing.T, nix standIn, stdin string, args ...string) (exitCode int, stdout, stderr string) {
 	t.Helper()
 	var out, errOut bytes.Buffer
-	program := cli{strings.NewReader(stdin), &out, &errOut, nix.run}
+	program := cli{strings.NewReader(stdin), &out, &errOut, nix.run, nix.getenv}
 	exitCode = program.run(context.Background(), args)
 	return exitCode, out.String(), errOut.String()
 }
@@ -60,7 +60,7 @@ func (closedWriter) Write([]byte) (int, error) { return 0, errors.New("closed") 
 
 func TestRunFailsWhenOutputCannotBeWritten(t *testing.T) {
 	var stderr bytes.Buffer
-	program := cli{strings.NewReader(""), closedWriter{}, &stderr, standIn{}.run}
+	program := cli{strings.NewReader(""), closedWriter{}, &stderr, standIn{}.run, standIn{}.getenv}
 	if code := program.run(context.Background(), []string{"--version"}); code != 2 {
 		t.Errorf("exit code = %d, want 2", code)
 	}
