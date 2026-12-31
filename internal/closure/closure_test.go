@@ -13,6 +13,7 @@ import (
 	"sync"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"github.com/Takishima/nix-ready/internal/cache"
 	"github.com/Takishima/nix-ready/internal/storepath"
@@ -393,7 +394,10 @@ func TestWalkStopsWhenCancelled(t *testing.T) {
 }
 
 func TestTheLimitOnParallelRequestsHoldsAcrossCaches(t *testing.T) {
-	const lookups = 2 * 3 * cache.MaxParallelRequests
+	const (
+		lookups    = 2 * 3 * cache.MaxParallelRequests
+		lookupWait = 10 * time.Second
+	)
 	roots := numbered(lookups / 2)
 	var (
 		mu             sync.Mutex
@@ -419,17 +423,37 @@ func TestTheLimitOnParallelRequestsHoldsAcrossCaches(t *testing.T) {
 	}
 	walker := newWalker(t, false, roots, first, second)
 
-	done := make(chan Result)
-	go func() { done <- walk(t, walker, nil, nil) }()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	ended := make(chan struct{})
+	go func() {
+		defer close(ended)
+		result, err := walker.Walk(ctx)
+		if unfound := len(result.MissingSoFar) + len(result.Unknown); ctx.Err() == nil && (err != nil || unfound != 0) {
+			t.Errorf("Walk did not find %d paths and gave the error %v", unfound, err)
+		}
+	}()
+	seen := 0
+	awaitLookup := func() {
+		select {
+		case <-arrived:
+			seen++
+		case <-time.After(lookupWait):
+			cancel()
+			close(release)
+			<-ended
+			t.Fatalf("the caches saw %d of %d lookups, and then none for %v", seen, lookups, lookupWait)
+		}
+	}
 	for range cache.MaxParallelRequests {
-		<-arrived
+		awaitLookup()
 	}
 	for range lookups - cache.MaxParallelRequests {
 		release <- struct{}{}
-		<-arrived
+		awaitLookup()
 	}
 	close(release)
-	<-done
+	<-ended
 
 	if peak != cache.MaxParallelRequests {
 		t.Errorf("the caches saw %d requests at once, want %d", peak, cache.MaxParallelRequests)
