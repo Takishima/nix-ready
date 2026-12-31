@@ -814,7 +814,10 @@ func TestLookupStopsWhenCancelledWhileItWaitsForASlot(t *testing.T) {
 }
 
 func TestClientLimitsParallelRequests(t *testing.T) {
-	const lookups = 2 * MaxParallelRequests
+	const (
+		lookups     = 2 * MaxParallelRequests
+		requestWait = 10 * time.Second
+	)
 	var (
 		mu             sync.Mutex
 		inFlight, peak int
@@ -837,16 +840,31 @@ func TestClientLimitsParallelRequests(t *testing.T) {
 	caches := []*Cache{open(t, client, server.URL+"/a"), open(t, client, server.URL+"/b")}
 	path := storePath(t, baseName)
 
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
 	var done sync.WaitGroup
 	for i := range lookups {
 		done.Go(func() {
-			if _, found, err := caches[i%len(caches)].Lookup(t.Context(), path); found || err != nil {
+			_, found, err := caches[i%len(caches)].Lookup(ctx, path)
+			if ctx.Err() == nil && (found || err != nil) {
 				t.Errorf("Lookup gave found %v and the error %v", found, err)
 			}
 		})
 	}
+	seen := 0
+	awaitRequest := func() {
+		select {
+		case <-arrived:
+			seen++
+		case <-time.After(requestWait):
+			cancel()
+			close(release)
+			done.Wait()
+			t.Fatalf("the server saw %d of %d requests, and then none for %v", seen, lookups, requestWait)
+		}
+	}
 	for range MaxParallelRequests {
-		<-arrived
+		awaitRequest()
 	}
 	// Without a limit the other lookups could still be on their way, and the peak would not show them.
 	if waiting := len(client.slots); waiting != MaxParallelRequests {
@@ -854,7 +872,7 @@ func TestClientLimitsParallelRequests(t *testing.T) {
 	}
 	for range lookups - MaxParallelRequests {
 		release <- struct{}{}
-		<-arrived
+		awaitRequest()
 	}
 	close(release)
 	done.Wait()
