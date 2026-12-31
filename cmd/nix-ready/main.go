@@ -34,10 +34,11 @@ type cli struct {
 	stdin          io.Reader
 	stdout, stderr io.Writer
 	runNix         nixsettings.RunNix
+	getenv         func(string) string
 }
 
 func main() {
-	program := cli{os.Stdin, os.Stdout, os.Stderr, runNix(nixWaitDelay)}
+	program := cli{os.Stdin, os.Stdout, os.Stderr, runNix(nixWaitDelay), os.Getenv}
 	os.Exit(program.run(context.Background(), os.Args[1:]))
 }
 

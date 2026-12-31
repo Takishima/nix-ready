@@ -16,6 +16,7 @@ import (
 	"github.com/Takishima/nix-ready/internal/check"
 	"github.com/Takishima/nix-ready/internal/input"
 	"github.com/Takishima/nix-ready/internal/nixsettings"
+	"github.com/Takishima/nix-ready/internal/proxy"
 )
 
 const (
@@ -27,6 +28,13 @@ such as ./result. Flags may stand before or after the paths.
 
 Flags:
 %s
+Environment:
+  http_proxy, https_proxy, all_proxy, no_proxy
+      A cache over HTTP or HTTPS is asked through the proxy that these name,
+      by the rules of curl, which asks for Nix. All but http_proxy are also
+      read in capitals. A SOCKS4 proxy is an error, and a socks5 proxy looks
+      up the name of the cache, as a socks5h proxy does.
+
 Exit codes:
   0  ready
   1  not ready: a path is in no cache
@@ -138,6 +146,7 @@ func (c cli) checkRequest(ctx context.Context, given checkFlags, paths []string)
 	return check.Request{
 		StoreDir:     settings.StoreDir,
 		NetrcFile:    settings.NetrcFile,
+		Proxies:      proxy.Read(c.getenv),
 		WorkingDir:   workingDir,
 		Caches:       caches,
 		Paths:        paths,
