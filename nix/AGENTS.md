@@ -21,6 +21,7 @@ Nix code for `nix-ready`, except `flake.nix`, which stays at the repository root
 
 - Add no flake input where nixpkgs has the package. Each input is one more thing to update and to trust. The nix-fast-build input is the exception: [the tests run upstream's own commits](tests/AGENTS.md#a-nix-fast-build-test-records-what-upstream-does-today), and nixpkgs has its releases only.
 - Take tools from this flake's lock, never from a bare `nixpkgs#<pkg>`. That resolves through the machine's [registry](https://nix.dev/manual/nix/latest/command-ref/new-cli/nix3-registry.html), so the version depends on the machine.
+- [`vendorHash`](https://nixos.org/manual/nixpkgs/stable/#var-go-vendorHash) pins the modules that `go.mod` and `go.sum` name, so it moves with them. After a change to either file, `nix run --inputs-from . nixpkgs#nix-update -- --flake --version=skip default` [rewrites it](https://github.com/Mic92/nix-update#readme), as the weekly workflow `update-go-modules` does.
 
 ## Reuse before you write
 
