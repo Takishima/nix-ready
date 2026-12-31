@@ -5,6 +5,7 @@ package storepath
 import (
 	"errors"
 	"fmt"
+	"path"
 	"strings"
 	"unicode/utf8"
 )
@@ -21,6 +22,14 @@ type Dir string
 
 type Path struct {
 	baseName string
+}
+
+// ParseDir takes the directory in the form that Nix prints it in, and cleans nothing.
+func ParseDir(dir string) (Dir, error) {
+	if !path.IsAbs(dir) || path.Clean(dir) != dir {
+		return "", fmt.Errorf("%q is not a store directory: it is not an absolute path in its shortest form", dir)
+	}
+	return Dir(dir), nil
 }
 
 // Parse takes a path in full, <dir>/<hash>-<name>, and nothing below it.

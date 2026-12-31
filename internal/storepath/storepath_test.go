@@ -1,6 +1,7 @@
 package storepath
 
 import (
+	"fmt"
 	"strconv"
 	"strings"
 	"testing"
@@ -124,6 +125,23 @@ func TestParseWithAnotherStoreDirectory(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			got, err := tt.dir.Parse(tt.path)
 			checkParsed(t, got, err, tt.path, baseName, tt.wantErr)
+		})
+	}
+}
+
+func TestParseDir(t *testing.T) {
+	for _, dir := range []string{"/nix/store", "/gnu/store", "/"} {
+		t.Run(dir, func(t *testing.T) {
+			if got, err := ParseDir(dir); err != nil || got != Dir(dir) {
+				t.Errorf("ParseDir(%q) = %q, %v", dir, got, err)
+			}
+		})
+	}
+	for _, dir := range []string{"", "nix/store", "/nix/store/", "/nix//store", "/nix/./store", "/nix/../store", "//"} {
+		t.Run("refuses "+dir, func(t *testing.T) {
+			if got, err := ParseDir(dir); err == nil || !strings.Contains(err.Error(), fmt.Sprintf("%q", dir)) {
+				t.Errorf("ParseDir(%q) = %q, %v, want an error that names it", dir, got, err)
+			}
 		})
 	}
 }
