@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -19,12 +21,18 @@ const (
 	doc = "00000000000000000000000000000003-doc"
 )
 
-// standIn answers as nix-instantiate and nix would on a machine with these settings.
+// standIn answers as nix-instantiate, nix and the environment would on a machine with
+// these settings.
 type standIn struct {
 	storeDir     string
 	substituters []string
 	netrcFile    string
 	fails        bool
+	environment  map[string]string
+}
+
+func (s standIn) getenv(name string) string {
+	return s.environment[name]
 }
 
 func (s standIn) run(_ context.Context, program string, _ ...string) ([]byte, error) {
@@ -152,6 +160,30 @@ func TestCheckExitsWithTwoWhenACacheGivesNoAnswer(t *testing.T) {
 	code, stdout, stderr = invoke(t, machine(cache), "", append(args, "--json")...)
 	wantOutcome(t, code, stdout, stderr, 2, fmt.Sprintf(
 		`{"type":"result","status":"unknown","missing":[],"allowedMissing":[],"unknown":[{"path":%q,"error":%q}]}`+"\n", cache.in(lib), failure),
+		"nix-ready: 1 path could not be looked up\n")
+}
+
+// The cache has no address of its own: only the proxy answers for it.
+func TestCheckAsksACacheThroughTheProxyOfTheEnvironment(t *testing.T) {
+	cache := newCache(t, "/nix/store")
+	cache.hold(app)
+	proxy := httptest.NewServer(http.FileServer(http.Dir(cache.folder)))
+	t.Cleanup(proxy.Close)
+	nix := standIn{storeDir: "/nix/store", environment: map[string]string{"http_proxy": proxy.URL}}
+
+	code, stdout, stderr := invoke(t, nix, "", "check", "--cache", "http://cache.example.org", cache.in(app))
+
+	wantOutcome(t, code, stdout, stderr, 0, "ready\n", "")
+}
+
+func TestCheckExitsWithTwoWhenTheProxyCannotBeUsed(t *testing.T) {
+	nix := standIn{storeDir: "/nix/store", environment: map[string]string{"HTTPS_PROXY": "socks4://user:secret@proxy.example.org"}}
+
+	code, stdout, stderr := invoke(t, nix, "", "check", "--cache", "https://cache.example.org", "/nix/store/"+app)
+
+	wantOutcome(t, code, stdout, stderr, 2,
+		"unknown /nix/store/"+app+`: Get "https://cache.example.org/nix-cache-info": the proxy in HTTPS_PROXY is a SOCKS4 proxy, `+
+			"which nix-ready cannot use: it can use http, https, socks5 and socks5h\n",
 		"nix-ready: 1 path could not be looked up\n")
 }
 
@@ -352,6 +384,10 @@ func TestCheckExplainsItsFlags(t *testing.T) {
 		}
 	}
 
+	if variables := "http_proxy, https_proxy, all_proxy, no_proxy"; !strings.Contains(stderr, variables) {
+		t.Errorf("the help does not name %s:\n%s", variables, stderr)
+	}
+
 	code, _, stderr = invoke(t, standIn{}, "", "check", "--no-such-flag")
 	if code != 2 || !strings.HasPrefix(stderr, "nix-ready: unknown flag: --no-such-flag\nUsage: nix-ready check") {
 		t.Errorf("exit code = %d, stderr = %q, want 2 and the usage of check", code, stderr)
@@ -360,7 +396,7 @@ func TestCheckExplainsItsFlags(t *testing.T) {
 
 func TestCheckFailsWhenStandardInputCannotBeRead(t *testing.T) {
 	var stdout, stderr bytes.Buffer
-	program := cli{iotest.ErrReader(errors.New("closed")), &stdout, &stderr, standIn{}.run}
+	program := cli{iotest.ErrReader(errors.New("closed")), &stdout, &stderr, standIn{}.run, standIn{}.getenv}
 	code := program.run(context.Background(), []string{"check", "--stdin"})
 	wantOutcome(t, code, stdout.String(), stderr.String(), 2, "", "nix-ready: standard input: closed\n")
 }
@@ -370,7 +406,7 @@ func TestCheckFailsWhenOutputCannotBeWritten(t *testing.T) {
 	cache.hold(app)
 	for _, format := range []string{"--stdin", "--json"} {
 		var stderr bytes.Buffer
-		program := cli{strings.NewReader(""), closedWriter{}, &stderr, machine(cache).run}
+		program := cli{strings.NewReader(""), closedWriter{}, &stderr, machine(cache).run, machine(cache).getenv}
 		if code := program.run(context.Background(), []string{"check", cache.in(app), format}); code != 2 {
 			t.Errorf("exit code with %s = %d, want 2", format, code)
 		}
