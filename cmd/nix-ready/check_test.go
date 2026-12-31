@@ -1,0 +1,381 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"testing/iotest"
+)
+
+const (
+	app = "00000000000000000000000000000001-app"
+	lib = "00000000000000000000000000000002-lib"
+	doc = "00000000000000000000000000000003-doc"
+)
+
+// standIn answers as nix-instantiate and nix would on a machine with these settings.
+type standIn struct {
+	storeDir     string
+	substituters []string
+	netrcFile    string
+	fails        bool
+}
+
+func (s standIn) run(_ context.Context, program string, _ ...string) ([]byte, error) {
+	switch {
+	case s.fails:
+		return nil, errors.New("exit status 1: error: cannot read the settings")
+	case program == "nix-instantiate":
+		return json.Marshal(s.storeDir)
+	}
+	type setting struct {
+		Value any `json:"value"`
+	}
+	return json.Marshal(map[string]setting{"substituters": {s.substituters}, "netrc-file": {s.netrcFile}})
+}
+
+type fileCache struct {
+	t        *testing.T
+	folder   string
+	storeDir string
+}
+
+func newCache(t *testing.T, storeDir string) fileCache {
+	t.Helper()
+	cache := fileCache{t, t.TempDir(), storeDir}
+	cache.write("nix-cache-info", "StoreDir: "+storeDir+"\n")
+	return cache
+}
+
+func (c fileCache) address() string {
+	return "file://" + c.folder
+}
+
+func (c fileCache) write(file, content string) {
+	c.t.Helper()
+	if err := os.WriteFile(filepath.Join(c.folder, file), []byte(content), 0o600); err != nil {
+		c.t.Fatal(err)
+	}
+}
+
+func (c fileCache) hold(baseName string, references ...string) {
+	c.t.Helper()
+	c.write(baseName[:32]+".narinfo", "StorePath: "+c.in(baseName)+"\n"+
+		"URL: nar/"+baseName[:32]+".nar\n"+
+		"NarHash: sha256:0hk5p0nnk6ma30l7d8c91gj2az9db0nw5yxzj4g7y8bi4ar916b6\n"+
+		"NarSize: 1\n"+
+		"References: "+strings.Join(references, " ")+"\n")
+}
+
+func (c fileCache) in(baseName string) string {
+	return c.storeDir + "/" + baseName
+}
+
+// machine is a stand-in whose only substituter is the cache.
+func machine(cache fileCache) standIn {
+	return standIn{storeDir: cache.storeDir, substituters: []string{cache.address()}, netrcFile: "/etc/nix/netrc"}
+}
+
+func wantOutcome(t *testing.T, gotCode int, gotStdout, gotStderr string, wantCode int, wantStdout, wantStderr string) {
+	t.Helper()
+	if gotCode != wantCode {
+		t.Errorf("exit code = %d, want %d", gotCode, wantCode)
+	}
+	if gotStdout != wantStdout {
+		t.Errorf("stdout = %q, want %q", gotStdout, wantStdout)
+	}
+	if gotStderr != wantStderr {
+		t.Errorf("stderr = %q, want %q", gotStderr, wantStderr)
+	}
+}
+
+func TestCheckSaysReady(t *testing.T) {
+	cache := newCache(t, "/nix/store")
+	cache.hold(app, lib)
+	cache.hold(lib)
+
+	code, stdout, stderr := invoke(t, machine(cache), "", "check", cache.in(app))
+	wantOutcome(t, code, stdout, stderr, 0, "ready\n", "")
+
+	code, stdout, stderr = invoke(t, machine(cache), "", "check", "--json", cache.in(app))
+	wantOutcome(t, code, stdout, stderr, 0, `{"type":"result","status":"ready","missing":[],"allowedMissing":[],"unknown":[]}`+"\n", "")
+}
+
+func TestCheckSaysNotReadyAndNamesWhatIsMissing(t *testing.T) {
+	cache := newCache(t, "/nix/store")
+	cache.hold(app, lib, doc)
+
+	code, stdout, stderr := invoke(t, machine(cache), "", "check", cache.in(app))
+	wantOutcome(t, code, stdout, stderr, 1,
+		"missing "+cache.in(lib)+"\nmissing "+cache.in(doc)+"\nnot ready: 2 paths are in no cache\n", "")
+
+	code, stdout, stderr = invoke(t, machine(cache), "", "check", cache.in(app), "--json")
+	wantOutcome(t, code, stdout, stderr, 1, fmt.Sprintf(
+		`{"type":"result","status":"notReady","missing":[%q,%q],"allowedMissing":[],"unknown":[]}`+"\n", cache.in(lib), cache.in(doc)), "")
+}
+
+func TestCheckListsAPathThatMayBeMissingApart(t *testing.T) {
+	cache := newCache(t, "/nix/store")
+	cache.hold(app, lib, doc)
+
+	code, stdout, stderr := invoke(t, machine(cache), "", "check", cache.in(app), "--allow-missing", cache.in(lib)+"/lib")
+	wantOutcome(t, code, stdout, stderr, 1,
+		"missing on purpose "+cache.in(lib)+"\nmissing "+cache.in(doc)+"\nnot ready: 1 path is in no cache\n", "")
+
+	allowBoth := []string{"check", cache.in(app), "--allow-missing", cache.in(lib), "--allow-missing=" + cache.in(doc)}
+	code, stdout, stderr = invoke(t, machine(cache), "", allowBoth...)
+	wantOutcome(t, code, stdout, stderr, 0,
+		"missing on purpose "+cache.in(lib)+"\nmissing on purpose "+cache.in(doc)+"\nready\n", "")
+
+	code, stdout, stderr = invoke(t, machine(cache), "", append(allowBoth, "--json")...)
+	wantOutcome(t, code, stdout, stderr, 0, fmt.Sprintf(
+		`{"type":"result","status":"ready","missing":[],"allowedMissing":[%q,%q],"unknown":[]}`+"\n", cache.in(lib), cache.in(doc)), "")
+}
+
+func TestCheckExitsWithTwoWhenACacheGivesNoAnswer(t *testing.T) {
+	cache := newCache(t, "/nix/store")
+	cache.hold(app, lib)
+	ofAnotherStore := newCache(t, "/gnu/store")
+	failure := fmt.Sprintf(`%s: it is for the store directory "/gnu/store", not "/nix/store"`, ofAnotherStore.address())
+	args := []string{"check", "--cache", ofAnotherStore.address(), "--cache", cache.address(), cache.in(app), "--allow-missing", cache.in(lib)}
+
+	code, stdout, stderr := invoke(t, machine(cache), "", args...)
+	wantOutcome(t, code, stdout, stderr, 2,
+		"unknown "+cache.in(lib)+": "+failure+"\n", "nix-ready: 1 path could not be looked up\n")
+
+	code, stdout, stderr = invoke(t, machine(cache), "", append(args, "--json")...)
+	wantOutcome(t, code, stdout, stderr, 2, fmt.Sprintf(
+		`{"type":"result","status":"unknown","missing":[],"allowedMissing":[],"unknown":[{"path":%q,"error":%q}]}`+"\n", cache.in(lib), failure),
+		"nix-ready: 1 path could not be looked up\n")
+}
+
+func TestCheckPrintsAnErrorOfSeveralLinesOnOne(t *testing.T) {
+	first, second := newCache(t, "/gnu/store"), newCache(t, "/gnu/store")
+	nix := standIn{storeDir: "/nix/store", substituters: []string{first.address(), second.address()}}
+
+	code, stdout, stderr := invoke(t, nix, "", "check", "/nix/store/"+app, "/nix/store/"+lib)
+	if code != 2 || strings.Count(stdout, "\n") != 2 || !strings.Contains(stdout, `"/nix/store"; `+second.address()) {
+		t.Errorf("exit code = %d, stdout = %q, want 2 and one line for each path", code, stdout)
+	}
+	if want := "nix-ready: 2 paths could not be looked up\n"; stderr != want {
+		t.Errorf("stderr = %q, want %q", stderr, want)
+	}
+}
+
+func TestCheckTakesFlagsBeforeAndAfterPaths(t *testing.T) {
+	cache := newCache(t, "/nix/store")
+	cache.hold(app)
+	cache.hold(lib)
+	noCache := standIn{storeDir: "/nix/store"}
+
+	for _, args := range [][]string{
+		{"--cache", cache.address(), cache.in(app), cache.in(lib)},
+		{cache.in(app), "--cache", cache.address(), cache.in(lib)},
+		{cache.in(app), cache.in(lib), "--cache=" + cache.address()},
+		{"--cache", cache.address(), "--", cache.in(app), cache.in(lib)},
+	} {
+		t.Run(strings.Join(args, " "), func(t *testing.T) {
+			code, stdout, stderr := invoke(t, noCache, "", append([]string{"check"}, args...)...)
+			wantOutcome(t, code, stdout, stderr, 0, "ready\n", "")
+		})
+	}
+
+	workingDir := t.TempDir()
+	t.Chdir(workingDir)
+	code, stdout, stderr := invoke(t, noCache, "", "check", "--cache", cache.address(), "--", cache.in(app), "--json")
+	wantOutcome(t, code, stdout, stderr, 2, "", `nix-ready: "--json" is not a store path: it is not in /nix/store, `+
+		"and it could not be followed there: readlink "+filepath.Join(physical(t, workingDir), "--json")+": no such file or directory\n")
+}
+
+// physical names a folder as the kernel does: a temporary folder may stand behind a link.
+func physical(t *testing.T, folder string) string {
+	t.Helper()
+	resolved, err := filepath.EvalSymlinks(folder)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return resolved
+}
+
+func TestCheckAsksTheGivenCachesInPlaceOfTheSubstituters(t *testing.T) {
+	substituter, given := newCache(t, "/nix/store"), newCache(t, "/nix/store")
+	substituter.hold(app)
+
+	code, stdout, stderr := invoke(t, machine(substituter), "", "check", "--cache", given.address(), substituter.in(app))
+	wantOutcome(t, code, stdout, stderr, 1, "missing "+substituter.in(app)+"\nnot ready: 1 path is in no cache\n", "")
+}
+
+func TestCheckTakesTheStoreDirectoryFromNix(t *testing.T) {
+	cache := newCache(t, "/gnu/store")
+	cache.hold(app, lib)
+
+	code, stdout, stderr := invoke(t, machine(cache), "", "check", "/gnu/store/"+app+"/bin/app")
+	wantOutcome(t, code, stdout, stderr, 1, "missing /gnu/store/"+lib+"\nnot ready: 1 path is in no cache\n", "")
+
+	code, stdout, stderr = invoke(t, machine(cache), "", "check", "/nix/store/"+app)
+	wantOutcome(t, code, stdout, stderr, 2, "", `nix-ready: "/nix/store/`+app+`" is not a store path: it is not in /gnu/store, `+
+		"and it could not be followed there: readlink /nix/store/"+app+": no such file or directory\n")
+}
+
+func TestCheckNamesTheNetrcFileOfNixForALoginInAnAddress(t *testing.T) {
+	nix := standIn{storeDir: "/nix/store", netrcFile: "/home/user/netrc"}
+
+	code, stdout, stderr := invoke(t, nix, "", "check", "--cache", "https://name:secret@cache.example", "/nix/store/"+app)
+	if code != 2 || !strings.Contains(stdout, "it belongs in the netrc file /home/user/netrc") || strings.Contains(stdout+stderr, "secret") {
+		t.Errorf("exit code = %d, stdout = %q, stderr = %q, want 2 and the netrc file named", code, stdout, stderr)
+	}
+}
+
+func TestCheckTakesPathsFromThreeSources(t *testing.T) {
+	cache := newCache(t, "/nix/store")
+	resultFile := filepath.Join(t.TempDir(), "result.json")
+	results := fmt.Sprintf(`{"results": [{"type": "BUILD", "attr": "doc", "success": true, "outputs": {"out": %q}}]}`, cache.in(doc))
+	if err := os.WriteFile(resultFile, []byte(results), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	code, stdout, stderr := invoke(t, machine(cache), cache.in(lib)+"\n", "check", cache.in(app), "--stdin", "--from-result", resultFile)
+	wantOutcome(t, code, stdout, stderr, 1,
+		"missing "+cache.in(app)+"\nmissing "+cache.in(lib)+"\nmissing "+cache.in(doc)+"\nnot ready: 3 paths are in no cache\n", "")
+
+	code, stdout, stderr = invoke(t, machine(cache), cache.in(lib)+"\n", "check", cache.in(app))
+	wantOutcome(t, code, stdout, stderr, 1, "missing "+cache.in(app)+"\nnot ready: 1 path is in no cache\n", "")
+}
+
+func TestCheckFollowsALinkInTheWorkingDirectory(t *testing.T) {
+	cache := newCache(t, "/nix/store")
+	workingDir := t.TempDir()
+	if err := os.Symlink(cache.in(app), filepath.Join(workingDir, "result")); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(workingDir)
+
+	code, stdout, stderr := invoke(t, machine(cache), "", "check", "./result")
+	wantOutcome(t, code, stdout, stderr, 1, "missing "+cache.in(app)+"\nnot ready: 1 path is in no cache\n", "")
+}
+
+func TestCheckStartsARelativePathWhereTheKernelDoes(t *testing.T) {
+	cache := newCache(t, "/nix/store")
+	root := t.TempDir()
+	for _, folder := range []string{"real/sub", "named"} {
+		if err := os.MkdirAll(filepath.Join(root, folder), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for link, target := range map[string]string{
+		"named/link":   filepath.Join(root, "real/sub"),
+		"real/result":  cache.in(app),
+		"named/result": cache.in(lib),
+	} {
+		if err := os.Symlink(target, filepath.Join(root, link)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Chdir(filepath.Join(root, "named/link"))
+
+	code, stdout, stderr := invoke(t, machine(cache), "", "check", "../result")
+	wantOutcome(t, code, stdout, stderr, 1, "missing "+cache.in(app)+"\nnot ready: 1 path is in no cache\n", "")
+}
+
+func TestCheckWithOutputsOnlyFollowsNoReference(t *testing.T) {
+	cache := newCache(t, "/nix/store")
+	cache.hold(app, lib)
+
+	code, stdout, stderr := invoke(t, machine(cache), "", "check", "--outputs-only", cache.in(app))
+	wantOutcome(t, code, stdout, stderr, 0, "ready\n", "")
+}
+
+func TestCheckFails(t *testing.T) {
+	cache := newCache(t, "/nix/store")
+	cache.hold(app)
+	inStore := cache.in(app)
+	folder := t.TempDir()
+	noResults := filepath.Join(folder, "no-results.json")
+	if err := os.WriteFile(noResults, []byte(`{}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	noFile := filepath.Join(folder, "no-such-file.json")
+	outside := filepath.Join(folder, "app")
+	notInStore := `nix-ready: "` + outside + `" is not a store path: it is not in /nix/store, ` +
+		"and it could not be followed there: readlink " + outside + ": no such file or directory\n"
+
+	tests := []struct {
+		name       string
+		nix        standIn
+		args       []string
+		wantStderr string
+	}{
+		{"no path", machine(cache), nil, "nix-ready: no path to check\n"},
+		{"no path on standard input", machine(cache), []string{"--stdin"}, "nix-ready: no path to check\n"},
+		{"no cache", standIn{storeDir: "/nix/store"}, []string{inStore}, "nix-ready: no cache to ask\n"},
+		{"an empty path", machine(cache), []string{inStore, ""}, `nix-ready: "" is not a store path: it is empty` + "\n"},
+		{"a path outside the store", machine(cache), []string{inStore, outside}, notInStore},
+		{
+			"a path that may be missing outside the store", machine(cache),
+			[]string{inStore, "--allow-missing", outside}, notInStore,
+		},
+		{
+			"no result file", machine(cache), []string{"--from-result", noFile},
+			"nix-ready: open " + noFile + ": no such file or directory\n",
+		},
+		{
+			"a file without results", machine(cache), []string{"--from-result", noResults},
+			"nix-ready: " + noResults + `: it has no "results", as a result file of nix-fast-build has` + "\n",
+		},
+		{
+			"Nix does not answer", standIn{fails: true}, []string{inStore},
+			"nix-ready: nix-instantiate: exit status 1: error: cannot read the settings\n",
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			code, stdout, stderr := invoke(t, test.nix, "", append([]string{"check"}, test.args...)...)
+			wantOutcome(t, code, stdout, stderr, 2, "", test.wantStderr)
+		})
+	}
+}
+
+func TestCheckExplainsItsFlags(t *testing.T) {
+	code, stdout, stderr := invoke(t, standIn{}, "", "check", "--help")
+	if code != 0 || stdout != "" {
+		t.Errorf("exit code = %d, stdout = %q, want 0 and the help on standard error", code, stdout)
+	}
+	for _, flag := range []string{"--cache url", "--stdin", "--from-result file", "--allow-missing path", "--outputs-only", "--json"} {
+		if !strings.Contains(stderr, flag) {
+			t.Errorf("the help does not name %s:\n%s", flag, stderr)
+		}
+	}
+
+	code, _, stderr = invoke(t, standIn{}, "", "check", "--no-such-flag")
+	if code != 2 || !strings.HasPrefix(stderr, "nix-ready: unknown flag: --no-such-flag\nUsage: nix-ready check") {
+		t.Errorf("exit code = %d, stderr = %q, want 2 and the usage of check", code, stderr)
+	}
+}
+
+func TestCheckFailsWhenStandardInputCannotBeRead(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	program := cli{iotest.ErrReader(errors.New("closed")), &stdout, &stderr, standIn{}.run}
+	code := program.run(context.Background(), []string{"check", "--stdin"})
+	wantOutcome(t, code, stdout.String(), stderr.String(), 2, "", "nix-ready: standard input: closed\n")
+}
+
+func TestCheckFailsWhenOutputCannotBeWritten(t *testing.T) {
+	cache := newCache(t, "/nix/store")
+	cache.hold(app)
+	for _, format := range []string{"--stdin", "--json"} {
+		var stderr bytes.Buffer
+		program := cli{strings.NewReader(""), closedWriter{}, &stderr, machine(cache).run}
+		if code := program.run(context.Background(), []string{"check", cache.in(app), format}); code != 2 {
+			t.Errorf("exit code with %s = %d, want 2", format, code)
+		}
+		if got, want := stderr.String(), "nix-ready: closed\n"; got != want {
+			t.Errorf("stderr with %s = %q, want %q", format, got, want)
+		}
+	}
+}

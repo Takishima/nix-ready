@@ -2,9 +2,22 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"errors"
+	"os/exec"
+	"strings"
 	"testing"
+	"time"
 )
+
+// invoke runs the command with a stand-in for the programs of Nix.
+func invoke(t *testing.T, nix standIn, stdin string, args ...string) (exitCode int, stdout, stderr string) {
+	t.Helper()
+	var out, errOut bytes.Buffer
+	program := cli{strings.NewReader(stdin), &out, &errOut, nix.run}
+	exitCode = program.run(context.Background(), args)
+	return exitCode, out.String(), errOut.String()
+}
 
 func TestRun(t *testing.T) {
 	tests := []struct {
@@ -21,19 +34,21 @@ func TestRun(t *testing.T) {
 		{name: "long flag with one dash", args: []string{"-version"}, wantCode: 2, wantUsage: true},
 		{name: "operand after version", args: []string{"--version", "extra"}, wantCode: 2, wantUsage: true},
 		{name: "operand before version", args: []string{"extra", "--version"}, wantCode: 2, wantUsage: true},
+		{name: "unknown command", args: []string{"promote"}, wantCode: 2, wantUsage: true},
+		{name: "command after version", args: []string{"--version", "check"}, wantCode: 2, wantUsage: true},
+		{name: "version after command", args: []string{"check", "--version"}, wantCode: 2, wantUsage: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			var stdout, stderr bytes.Buffer
-			code := run(tt.args, &stdout, &stderr)
+			code, stdout, stderr := invoke(t, standIn{}, "", tt.args...)
 			if code != tt.wantCode {
 				t.Errorf("exit code = %d, want %d", code, tt.wantCode)
 			}
-			if got := stdout.String(); got != tt.wantStdout {
-				t.Errorf("stdout = %q, want %q", got, tt.wantStdout)
+			if stdout != tt.wantStdout {
+				t.Errorf("stdout = %q, want %q", stdout, tt.wantStdout)
 			}
-			if gotUsage := stderr.Len() > 0; gotUsage != tt.wantUsage {
-				t.Errorf("stderr = %q, want usage: %v", stderr.String(), tt.wantUsage)
+			if gotUsage := strings.Contains(stderr, "Usage: nix-ready"); gotUsage != tt.wantUsage {
+				t.Errorf("stderr = %q, want usage: %v", stderr, tt.wantUsage)
 			}
 		})
 	}
@@ -45,10 +60,20 @@ func (closedWriter) Write([]byte) (int, error) { return 0, errors.New("closed") 
 
 func TestRunFailsWhenOutputCannotBeWritten(t *testing.T) {
 	var stderr bytes.Buffer
-	if code := run([]string{"--version"}, closedWriter{}, &stderr); code != 2 {
+	program := cli{strings.NewReader(""), closedWriter{}, &stderr, standIn{}.run}
+	if code := program.run(context.Background(), []string{"--version"}); code != 2 {
 		t.Errorf("exit code = %d, want 2", code)
 	}
 	if got, want := stderr.String(), "nix-ready: closed\n"; got != want {
 		t.Errorf("stderr = %q, want %q", got, want)
+	}
+}
+
+func TestRunNixDoesNotWaitForWhatAProgramLeftRunning(t *testing.T) {
+	run := runNix(50 * time.Millisecond)
+
+	_, err := run(t.Context(), "sh", "-c", "sleep 5 & echo said")
+	if !errors.Is(err, exec.ErrWaitDelay) {
+		t.Errorf("runNix() fails with %v, want %v", err, exec.ErrWaitDelay)
 	}
 }
