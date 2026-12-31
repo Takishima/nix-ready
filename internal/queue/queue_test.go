@@ -118,6 +118,19 @@ func (d *writingDisk) rename(from, to string) error {
 	return d.osDisk.rename(from, to)
 }
 
+// unreadableDisk fails to open one file, as a process does that has no file handle left.
+type unreadableDisk struct {
+	osDisk
+	file string
+}
+
+func (d unreadableDisk) open(name string) (*os.File, error) {
+	if name == d.file {
+		return nil, errFault
+	}
+	return d.osDisk.open(name)
+}
+
 func newFolders(t *testing.T) string {
 	t.Helper()
 	folder := t.TempDir()
@@ -618,6 +631,23 @@ func TestClaimReadsAgainARecordThatAWriterMayHaveReplaced(t *testing.T) {
 	})
 }
 
+func TestClaimLeavesInFlightARecordThatItCouldNotReadAgain(t *testing.T) {
+	folder := newFolders(t)
+	q := New(folder, nixStore)
+	add(t, q, app)
+	q.disk = unreadableDisk{file: filepath.Join(folder, inflight, app+recordSuffix)}
+
+	claimNone(t, q, 1, errFault.Error(), "")
+	if held, want := onDisk(t, folder), records(inflight, app); !maps.Equal(held, want) {
+		t.Errorf("the folders hold %q, want %q", held, want)
+	}
+	restarted := New(folder, nixStore)
+	if err := restarted.Replay(); err != nil {
+		t.Fatal(err)
+	}
+	claim(t, restarted, app, "")
+}
+
 func TestClaimCountsTheRecordsItLeaves(t *testing.T) {
 	folder := newFolders(t)
 	put(t, folder, inbox+"/"+app+recordSuffix, "", 2*time.Hour)
@@ -793,6 +823,62 @@ func TestReplayGivesUpARecordInFlightThatItCannotRead(t *testing.T) {
 	if held := onDisk(t, folder); !maps.Equal(held, want) {
 		t.Errorf("the folders hold %q, want %q", held, want)
 	}
+}
+
+func TestReplayGivesUpWhatIsNotARegularFile(t *testing.T) {
+	elsewhere := filepath.Join(t.TempDir(), "record")
+	if err := os.WriteFile(elsewhere, []byte(recordOf(app)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	tests := []struct {
+		name string
+		make func(name string) error
+	}{
+		{name: "a link to a record", make: func(name string) error { return os.Symlink(elsewhere, name) }},
+		{name: "a named pipe", make: func(name string) error { return syscall.Mkfifo(name, 0o644) }},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			folder := newFolders(t)
+			name := filepath.Join(folder, inflight, app+recordSuffix)
+			if err := tt.make(name); err != nil {
+				t.Fatal(err)
+			}
+			made, err := os.Lstat(name)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			err = New(folder, nixStore).Replay()
+			if want := ", so it is in " + filepath.Join(folder, failed) + " now"; err == nil || !strings.HasSuffix(err.Error(), want) {
+				t.Errorf("Replay = %v, want an error that ends with %q", err, want)
+			}
+			moved, err := os.Lstat(filepath.Join(folder, failed, app+recordSuffix))
+			if err != nil || moved.Mode() != made.Mode() {
+				t.Errorf("failed/ holds %v, %v, want what was made: %v", moved, err, made.Mode())
+			}
+		})
+	}
+}
+
+func TestReplayLeavesInFlightARecordThatItCouldNotRead(t *testing.T) {
+	folder := newFolders(t)
+	q := New(folder, nixStore)
+	add(t, q, app, lib)
+	claim(t, q, app, lib)
+	q.disk = unreadableDisk{file: filepath.Join(folder, inflight, app+recordSuffix)}
+
+	if err := q.Replay(); !errors.Is(err, errFault) {
+		t.Errorf("Replay = %v, want %v", err, errFault)
+	}
+	if held, want := onDisk(t, folder), records(inflight, app, inbox, lib); !maps.Equal(held, want) {
+		t.Errorf("the folders hold %q, want %q", held, want)
+	}
+	q.disk = osDisk{}
+	if err := q.Replay(); err != nil {
+		t.Fatal(err)
+	}
+	claim(t, q, app, lib, "")
 }
 
 func TestReplayGoesOnPastARecordThatItCannotMove(t *testing.T) {

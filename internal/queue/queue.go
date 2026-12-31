@@ -55,9 +55,11 @@ type Queue struct {
 	leftFirst error
 }
 
-// disk has every call that changes a file or a folder, so that a test can stop between two of them.
+// disk has every call that changes a file or a folder, so that a test can stop between two of
+// them, and the call that opens a record, so that a test can make a read fail.
 type disk interface {
 	create(name string) (file, error)
+	open(name string) (*os.File, error)
 	rename(from, to string) error
 	remove(name string) error
 	syncFolder(folder string) error
@@ -68,10 +70,19 @@ type file interface {
 	Sync() error
 }
 
+// refused is the error for a record that no later read accepts. Any other error of a read
+// says nothing about the record.
+type refused struct{ error }
+
 type osDisk struct{}
 
 func (osDisk) create(name string) (file, error) {
 	return os.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, recordMode)
+}
+
+// open follows no link, and does not wait for the writer of a named pipe.
+func (osDisk) open(name string) (*os.File, error) {
+	return os.OpenFile(name, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 }
 
 func (osDisk) rename(from, to string) error {
@@ -108,7 +119,7 @@ func (q *Queue) Add(path storepath.Path) error {
 	}
 	content = append(content, '\n')
 	place := q.in(inbox, recordName(path))
-	if waiting, err := readStart(place); err == nil && bytes.Equal(waiting, content) {
+	if waiting, err := q.readStart(place); err == nil && bytes.Equal(waiting, content) {
 		return q.disk.syncFolder(q.in(inbox, ""))
 	}
 
@@ -176,7 +187,7 @@ func (q *Queue) Fail(path storepath.Path) error {
 }
 
 // Replay is for a publisher that starts. It returns to inbox/ what the last one left in inflight/,
-// gives up what it cannot read, and removes dead writers' temporary files. It goes on after an error.
+// gives up what it refuses, and removes dead writers' temporary files. It goes on after an error.
 func (q *Queue) Replay() error {
 	names, err := recordNames(q.in(inflight, ""))
 	if err != nil {
@@ -184,11 +195,16 @@ func (q *Queue) Replay() error {
 	}
 	var errs []error
 	for _, name := range names {
-		// What waits for the same path is the same record, or one that this version cannot read.
-		if _, err := q.read(inflight, name); err != nil {
-			errs = append(errs, q.giveUp(name, err))
-		} else {
+		_, err := q.read(inflight, name)
+		switch {
+		case err == nil:
+			// What waits for the same path is the same record, or one that this version cannot read.
 			errs = append(errs, q.disk.rename(q.in(inflight, name), q.in(inbox, name)))
+		case errors.As(err, new(refused)):
+			errs = append(errs, q.giveUp(name, err))
+		default:
+			// The record stays for the next Replay.
+			errs = append(errs, err)
 		}
 	}
 
@@ -229,13 +245,14 @@ func (q *Queue) move(name string) (storepath.Path, error) {
 	}
 	// A writer may have replaced the record since it was read. None reaches it in inflight/.
 	path, err := q.read(inflight, name)
-	if err != nil {
+	if errors.As(err, new(refused)) {
 		return storepath.Path{}, q.giveUp(name, err)
 	}
-	return path, nil
+	// After a read that failed, the record stays in inflight/ for the next Replay.
+	return path, err
 }
 
-// giveUp is for a record in inflight/ that this version cannot read. No caller holds it, and in
+// giveUp is for a record in inflight/ that this version refuses. No caller holds it, and in
 // inbox/ it could replace a record that a writer has added since.
 func (q *Queue) giveUp(name string, unread error) error {
 	if err := q.disk.rename(q.in(inflight, name), q.in(failed, name)); err != nil {
@@ -245,13 +262,13 @@ func (q *Queue) giveUp(name string, unread error) error {
 }
 
 func (q *Queue) read(subfolder, name string) (storepath.Path, error) {
-	content, err := readStart(q.in(subfolder, name))
+	content, err := q.readStart(q.in(subfolder, name))
 	if err != nil {
 		return storepath.Path{}, err
 	}
 	path, err := q.parse(name, content)
 	if err != nil {
-		return storepath.Path{}, fmt.Errorf("%s: %w", name, err)
+		return storepath.Path{}, refused{fmt.Errorf("%s: %w", name, err)}
 	}
 	return path, nil
 }
@@ -326,9 +343,12 @@ func oldestFirst(folder string) ([]string, error) {
 }
 
 // readStart reads one byte more than a record may have, so that parse can tell a larger file.
-func readStart(name string) ([]byte, error) {
-	// It follows no link, and does not wait for the writer of a named pipe.
-	opened, err := os.OpenFile(name, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+func (q *Queue) readStart(name string) ([]byte, error) {
+	opened, err := q.disk.open(name)
+	if errors.Is(err, syscall.ELOOP) {
+		// The name is a link, which open does not follow.
+		return nil, refused{err}
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -338,7 +358,7 @@ func readStart(name string) ([]byte, error) {
 		return nil, err
 	}
 	if !info.Mode().IsRegular() {
-		return nil, fmt.Errorf("%s is not a regular file", name)
+		return nil, refused{fmt.Errorf("%s is not a regular file", name)}
 	}
 	return io.ReadAll(io.LimitReader(opened, maxRecordSize+1))
 }
