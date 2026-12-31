@@ -176,7 +176,7 @@ func (q *Queue) Fail(path storepath.Path) error {
 }
 
 // Replay is for a publisher that starts. It returns to inbox/ what the last one left in inflight/,
-// and removes the temporary files of writers that died. It goes on after an error.
+// gives up what it cannot read, and removes dead writers' temporary files. It goes on after an error.
 func (q *Queue) Replay() error {
 	names, err := recordNames(q.in(inflight, ""))
 	if err != nil {

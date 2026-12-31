@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -30,6 +31,7 @@ var errTooLarge = fmt.Errorf("the file is larger than %d bytes", maxFileSize)
 
 type Client struct {
 	storeDir    storepath.Dir
+	netrcFile   string
 	transport   *http.Transport
 	timeout     time.Duration
 	credentials []netrcEntry
@@ -38,9 +40,10 @@ type Client struct {
 }
 
 type Cache struct {
-	client  *Client
-	address string
-	fetch   fetcher
+	client   *Client
+	address  string
+	fetch    fetcher
+	priority int
 }
 
 type fetcher func(ctx context.Context, file string) ([]byte, answer, error)
@@ -57,7 +60,8 @@ const (
 func NewClient(storeDir storepath.Dir, netrcFile string) *Client {
 	netrc, _ := os.ReadFile(netrcFile)
 	return &Client{
-		storeDir: storeDir,
+		storeDir:  storeDir,
+		netrcFile: netrcFile,
 		// http.DefaultTransport would take a proxy from the environment.
 		transport: &http.Transport{
 			IdleConnTimeout: idleTimeout,
@@ -81,12 +85,13 @@ func (c *Client) Open(ctx context.Context, address string) (*Cache, error) {
 		return nil, errors.New("the address of a cache is not a URL of the form scheme://host/path")
 	}
 	hasLogin := location.User != nil
+	settings := location.Query()
 	// Nix reads the query as settings of its own and sends none of it.
 	location.User, location.RawQuery, location.ForceQuery = nil, "", false
 	cache := &Cache{client: c, address: location.String()}
 	switch {
 	case hasLogin:
-		return nil, fmt.Errorf("%s: a login in the address of a cache is not read", cache.address)
+		return nil, fmt.Errorf("%s: a login in the address of a cache is not read: it belongs in the netrc file %s", cache.address, c.netrcFile)
 	case (location.Scheme == "http" || location.Scheme == "https") && location.Hostname() != "":
 		cache.fetch = c.overHTTP(location)
 	case location.Scheme == "file" && location.Host == "" && filepath.IsAbs(location.Path):
@@ -104,10 +109,22 @@ func (c *Client) Open(ctx context.Context, address string) (*Cache, error) {
 	case answer == missing && location.Scheme != "file":
 		return nil, fmt.Errorf("%s has no %s, so it is not a binary cache", cache.address, cacheInfoFile)
 	}
-	if err := checkStoreDir(string(cacheInfo), c.storeDir); err != nil {
+	if cache.priority, err = readCacheInfo(string(cacheInfo), c.storeDir); err != nil {
 		return nil, fmt.Errorf("%s: %w", cache.address, err)
 	}
+	if inAddress := settings["priority"]; len(inAddress) > 0 {
+		priority, err := strconv.ParseInt(inAddress[0], 10, 32)
+		if err != nil {
+			return nil, fmt.Errorf("%s: the priority %q in the address is not a number of 32 bits", cache.address, inAddress[0])
+		}
+		cache.priority = int(priority)
+	}
 	return cache, nil
+}
+
+// Priority ranks the cache among substituters as Nix does: the one with the lower number is asked first.
+func (c *Cache) Priority() int {
+	return c.priority
 }
 
 // Lookup reports a narinfo for another path than the one asked for as missing: Nix's
@@ -168,15 +185,31 @@ func readWhole(file io.Reader) ([]byte, error) {
 	return content, err
 }
 
-func checkStoreDir(cacheInfo string, want storepath.Dir) error {
+func readCacheInfo(cacheInfo string, want storepath.Dir) (priority int, err error) {
 	for line := range strings.SplitSeq(cacheInfo, "\n") {
 		name, value, found := strings.Cut(line, ":")
-		if !found || name != "StoreDir" {
+		if !found {
 			continue
 		}
-		if storeDir := strings.Trim(value, " \t\r\n"); storeDir != string(want) {
-			return fmt.Errorf("it is for the store directory %q, not %q", storeDir, want)
+		value = strings.Trim(value, " \t\r\n")
+		switch name {
+		case "StoreDir":
+			if value != string(want) {
+				return 0, fmt.Errorf("it is for the store directory %q, not %q", value, want)
+			}
+		case "Priority":
+			if priority, err = leadingInt(value); err != nil {
+				return 0, fmt.Errorf("its Priority %q does not start with a number of 32 bits", value)
+			}
 		}
 	}
-	return nil
+	return priority, nil
+}
+
+// leadingInt ignores what follows the digits, as the stoi of C++ does, which Nix reads a
+// Priority with.
+func leadingInt(text string) (int, error) {
+	digits := strings.TrimLeft(strings.TrimLeft(text, "+-"), "0123456789")
+	number, err := strconv.ParseInt(strings.TrimSuffix(text, digits), 10, 32)
+	return int(number), err
 }

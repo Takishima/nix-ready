@@ -1,0 +1,65 @@
+# nix-ready check, with the node's Nix, a cache that `nix copy` fills and a
+# result file that nix-fast-build writes.
+{
+  lib,
+  jobs,
+  cache,
+  nix-fast-build-upstream,
+  ...
+}:
+{
+  name = "check";
+
+  nodes.machine.nix.settings.substituters = lib.mkForce [ cache ];
+
+  testScript = ''
+    import json
+
+    nix = "nix --extra-experimental-features nix-command"
+    check = "nix-ready check"
+
+    machine.wait_for_unit("nix-daemon.socket")
+    machine.succeed("nix-build ${jobs} -A dependent --out-link /tmp/result")
+    dependent = machine.succeed("readlink /tmp/result").strip()
+    dependency = machine.succeed(f"cat {dependent}").strip()
+
+    with subtest("check says not ready while the cache is empty"):
+        status, out = machine.execute(f"{check} --cache ${cache} {dependent}")
+        assert status == 1, out
+        assert out == f"missing {dependent}\nnot ready: 1 path is in no cache\n", out
+
+    with subtest("check says ready once the cache holds the closure"):
+        machine.succeed(f"{nix} copy --to ${cache} {dependent}")
+        out = machine.succeed(f"{check} --cache ${cache} {dependent}")
+        assert out == "ready\n", out
+
+    with subtest("without --cache, check asks the substituters of Nix"):
+        status, out = machine.execute(f"NIX_CONFIG='substituters =' {check} {dependent} 2>&1")
+        assert status == 2 and out == "nix-ready: no cache to ask\n", out
+        out = machine.succeed(f"{check} /tmp/result")
+        assert out == "ready\n", out
+
+    with subtest("check names a dependency whose narinfo is gone, and exits with 1"):
+        narinfo = dependency.removeprefix("/nix/store/")[:32] + ".narinfo"
+        machine.succeed("rm ${lib.removePrefix "file://" cache}/" + narinfo)
+        status, out = machine.execute(f"{check} --cache ${cache} {dependent}")
+        assert status == 1, out
+        assert out == f"missing {dependency}\nnot ready: 1 path is in no cache\n", out
+
+    with subtest("check takes the outputs of a build from nix-fast-build's result file"):
+        machine.succeed(
+            "${lib.getExe nix-fast-build-upstream} --file ${jobs}"
+            " --select 'jobs: { inherit (jobs) dependent; }'"
+            " --result-file /tmp/results.json"
+        )
+        status, out = machine.execute(f"{check} --from-result /tmp/results.json --json")
+        assert status == 1, out
+        assert json.loads(out) == {
+            "type": "result",
+            "status": "notReady",
+            "missing": [dependency],
+            "allowedMissing": [],
+            "unknown": [],
+        }, out
+  '';
+}
