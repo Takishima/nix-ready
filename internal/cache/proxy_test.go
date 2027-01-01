@@ -9,9 +9,12 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -154,9 +157,19 @@ type fakeSOCKS struct {
 	asked    []string
 }
 
-func startSOCKS(t *testing.T, upstream string) (*fakeSOCKS, string) {
+func startSOCKS(t *testing.T, network, upstream string) (*fakeSOCKS, string) {
 	t.Helper()
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	address := "127.0.0.1:0"
+	if network == "unix" {
+		// A socket path holds 107 bytes at most, and t.TempDir has the name of the test in it.
+		folder, err := os.MkdirTemp("", "socks")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { os.RemoveAll(folder) })
+		address = filepath.Join(folder, "proxy")
+	}
+	listener, err := net.Listen(network, address)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -180,28 +193,44 @@ func (p *fakeSOCKS) serve(client net.Conn) {
 		io.ReadFull(client, bytes)
 		return bytes
 	}
-	login := "none"
-	if methods := read(read(2)[1]); slices.Contains(methods, 2) {
-		client.Write([]byte{5, 2})
-		user := read(read(2)[1])
-		login = string(user) + ":" + string(read(read(1)[0]))
-		client.Write([]byte{1, 0})
-	} else {
-		client.Write([]byte{5, 0})
+	upToZero := func() string {
+		var text []byte
+		for next := read(1)[0]; next != 0; next = read(1)[0] {
+			text = append(text, next)
+		}
+		return string(text)
 	}
-	host := "an address"
-	switch read(4)[3] {
-	case 1:
-		read(net.IPv4len)
-	case 4:
-		read(net.IPv6len)
-	default:
-		host = string(read(read(1)[0]))
+	login, host, granted := "none", "an address", []byte{5, 0, 0, 1, 0, 0, 0, 0, 0, 0}
+	var port []byte
+	if version := read(1)[0]; version == 4 {
+		request := read(7)
+		login, port, granted = upToZero(), request[1:3], []byte{0, 90, 0, 0, 0, 0, 0, 0}
+		if request[3] == 0 && request[4] == 0 && request[5] == 0 {
+			host = upToZero()
+		}
+	} else {
+		if methods := read(read(1)[0]); slices.Contains(methods, 2) {
+			client.Write([]byte{5, 2})
+			user := read(read(2)[1])
+			login = string(user) + ":" + string(read(read(1)[0]))
+			client.Write([]byte{1, 0})
+		} else {
+			client.Write([]byte{5, 0})
+		}
+		switch read(4)[3] {
+		case 1:
+			read(net.IPv4len)
+		case 4:
+			read(net.IPv6len)
+		default:
+			host = string(read(read(1)[0]))
+		}
+		port = read(2)
 	}
 	p.mu.Lock()
-	p.asked = append(p.asked, fmt.Sprintf("login %s, to %s, port %d", login, host, binary.BigEndian.Uint16(read(2))))
+	p.asked = append(p.asked, fmt.Sprintf("login %s, to %s, port %d", login, host, binary.BigEndian.Uint16(port)))
 	p.mu.Unlock()
-	client.Write([]byte{5, 0, 0, 1, 0, 0, 0, 0, 0, 0})
+	client.Write(granted)
 	join(client, p.upstream)
 }
 
@@ -220,6 +249,10 @@ func TestLookupAsksThroughASOCKSProxy(t *testing.T) {
 		{"http://localhost:8080", "socks5://%s", "login none, to an address, port 8080"},
 		{"http://cache.example.org", "socks5h://user:secret@%s", "login user:secret, to cache.example.org, port 80"},
 		{"http://cache.example.org", "socks5h://:secret@%s", "login :secret, to cache.example.org, port 80"},
+		{"http://cache.example.org", "socks5h://@%s", "login :, to cache.example.org, port 80"},
+		{"http://cache.example.org", "socks4a://someone@%s", "login someone, to cache.example.org, port 80"},
+		{"http://localhost:8080", "socks4://%s", "login , to an address, port 8080"},
+		{"http://localhost:8080", "socks://%s", "login , to an address, port 8080"},
 		{"https://example.com", "socks5h://%s", "login none, to example.com, port 443"},
 	} {
 		t.Run(test.cache+" "+test.variable, func(t *testing.T) {
@@ -227,7 +260,7 @@ func TestLookupAsksThroughASOCKSProxy(t *testing.T) {
 			if strings.HasPrefix(test.cache, "https:") {
 				upstream = secure
 			}
-			through, address := startSOCKS(t, upstream.Listener.Addr().String())
+			through, address := startSOCKS(t, "tcp", upstream.Listener.Addr().String())
 			client, _ := clientThrough(t, proxy.Variables{All: proxy.Variable{Name: "all_proxy", Value: fmt.Sprintf(test.variable, address)}})
 			client.socks.TLSClientConfig = secure.Client().Transport.(*http.Transport).TLSClientConfig
 			client.timeout = 5 * time.Second
@@ -244,6 +277,32 @@ func TestLookupAsksThroughASOCKSProxy(t *testing.T) {
 	}
 }
 
+func TestLookupAsksThroughASOCKSProxyOnASocket(t *testing.T) {
+	through, socket := startSOCKS(t, "unix", fakeCache(t, respond(200, helloNarinfo)).Listener.Addr().String())
+	client, _ := clientThrough(t, proxy.Variables{HTTP: proxy.Variable{Name: "http_proxy", Value: "socks5h://localhost" + socket}})
+
+	_, found, err := open(t, client, "http://cache.example.org").Lookup(t.Context(), storePath(t, baseName))
+
+	if !found || err != nil {
+		t.Errorf("Lookup gave found %v and the error %v", found, err)
+	}
+	if got, want := through.requests(), []string{"login none, to cache.example.org, port 80"}; !slices.Equal(got, want) {
+		t.Errorf("the proxy was asked for %q, want %q", got, want)
+	}
+}
+
+func TestAProxyOnASocketThatFailsIsAnErrorThatNamesTheSocket(t *testing.T) {
+	socket := filepath.Join(t.TempDir(), "none")
+	client, _ := clientThrough(t, proxy.Variables{HTTP: proxy.Variable{Name: "http_proxy", Value: "socks5h://localhost" + socket}})
+
+	_, err := client.Open(t.Context(), "http://cache.example.org")
+
+	want := fmt.Sprintf("Get %q: through the proxy %q: %v, at attempt 5 of 5", "http://cache.example.org/"+cacheInfoFile, socket, syscall.ENOENT)
+	if err == nil || err.Error() != want {
+		t.Errorf("Open gave the error %v, want %s", err, want)
+	}
+}
+
 func TestAnHTTPSCacheIsAskedOverHTTP2ThroughASOCKSProxy(t *testing.T) {
 	protocols := make(chan string, 1)
 	secure := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -253,7 +312,7 @@ func TestAnHTTPSCacheIsAskedOverHTTP2ThroughASOCKSProxy(t *testing.T) {
 	secure.EnableHTTP2 = true
 	secure.StartTLS()
 	t.Cleanup(secure.Close)
-	_, address := startSOCKS(t, secure.Listener.Addr().String())
+	_, address := startSOCKS(t, "tcp", secure.Listener.Addr().String())
 	client, _ := clientThrough(t, proxy.Variables{All: proxy.Variable{Name: "all_proxy", Value: "socks5h://" + address}})
 	client.socks.TLSClientConfig = secure.Client().Transport.(*http.Transport).TLSClientConfig
 
@@ -267,7 +326,7 @@ func TestAnHTTPSCacheIsAskedOverHTTP2ThroughASOCKSProxy(t *testing.T) {
 func TestASpellingOfAHostThatNoProxyDoesNotNameIsAskedThroughTheSOCKSProxy(t *testing.T) {
 	server := fakeCache(t, respond(200, helloNarinfo))
 	_, port, _ := net.SplitHostPort(server.Listener.Addr().String())
-	through, address := startSOCKS(t, server.Listener.Addr().String())
+	through, address := startSOCKS(t, "tcp", server.Listener.Addr().String())
 	client, _ := clientThrough(t, proxy.Variables{
 		All:     proxy.Variable{Name: "all_proxy", Value: "socks5h://" + address},
 		NoProxy: proxy.Variable{Name: "no_proxy", Value: "localhost"},
@@ -387,7 +446,7 @@ func TestATimeoutThroughAProxyIsNotTriedAgain(t *testing.T) {
 }
 
 func TestAProxyVariableThatCannotBeUsedIsNotTriedAgain(t *testing.T) {
-	for _, value := range []string{"socks4://user:secret@127.0.0.1:1080", "http://user:secret@127.0.0.1:65536"} {
+	for _, value := range []string{"ftp://user:secret@127.0.0.1:1080", "http://user:secret@127.0.0.1:65536"} {
 		t.Run(value, func(t *testing.T) {
 			client, delays := clientThrough(t, proxy.Variables{HTTP: proxy.Variable{Name: "http_proxy", Value: value}})
 

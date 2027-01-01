@@ -161,7 +161,8 @@ func (c *Client) ask(request *http.Request) (*http.Response, error) {
 	case through == nil:
 		return nil, inOwnWords(err)
 	}
-	return nil, &url.Error{Op: "through the proxy", URL: through.Host, Err: inOwnWords(err)}
+	// A proxy on a socket has a path and no host.
+	return nil, &url.Error{Op: "through the proxy", URL: through.Host + through.Path, Err: inOwnWords(err)}
 }
 
 // authorize gives a request the login of its own host, as curl does, also after a redirect.

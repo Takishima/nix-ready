@@ -32,8 +32,8 @@ Environment:
   http_proxy, https_proxy, all_proxy, no_proxy
       A cache over HTTP or HTTPS is asked through the proxy that these name,
       by the rules of curl, which asks for Nix. All but http_proxy are also
-      read in capitals. A SOCKS4 proxy is an error, and a socks5 proxy looks
-      up the name of the cache, as a socks5h proxy does.
+      read in capitals. Unlike curl, nix-ready offers a SOCKS5 proxy no
+      login with GSSAPI.
 
 Exit codes:
   0  ready

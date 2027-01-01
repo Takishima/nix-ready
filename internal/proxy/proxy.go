@@ -82,10 +82,12 @@ func (v Variable) address() (*url.URL, error) {
 		login, host = "", authority
 	}
 	parsed, err := url.Parse("//" + host)
+	// For curl, a SOCKS proxy at localhost with a path is a socket, and that path may hold an @.
+	atLocalhost := strings.HasPrefix(scheme, "socks") && err == nil && strings.EqualFold(parsed.Hostname(), "localhost")
 	switch {
 	case strings.ContainsFunc(v.Value, blankOrControl):
 		return unusable("cannot be read as an address")
-	case strings.Contains(rest, "@"):
+	case strings.Contains(rest, "@") && !atLocalhost:
 		// What stands before it is the start of a login more often than a host.
 		return unusable("has an @ after a /, a ? or a #, which a login holds as %2F, %3F or %23")
 	case err != nil, strings.Contains(host, "@"), nameWithColon(host, parsed):
@@ -95,7 +97,8 @@ func (v Variable) address() (*url.URL, error) {
 	}
 	user, password, _ := strings.Cut(login, ":")
 	user, password = unescaped(user), unescaped(password)
-	if strings.ContainsFunc(user+password, func(r rune) bool { return r < ' ' }) {
+	isControl := func(r rune) bool { return r < ' ' }
+	if strings.ContainsFunc(user+password, isControl) {
 		return unusable("holds a control character in its login")
 	}
 
@@ -111,24 +114,26 @@ func (v Variable) address() (*url.URL, error) {
 	case found == nil && strings.HasSuffix(host, ":"):
 		return unusable("has a port that is no number from 0 to 65535")
 	}
-	path, _ := upTo(rest, "?#")
 	switch scheme {
-	case "http":
+	case "http", "socks4", "socks4a", "socks5", "socks5h":
 		port = orDefault(port, "1080")
 	case "https":
 		port = orDefault(port, "443")
-	case "socks5", "socks5h":
-		if strings.EqualFold(parsed.Hostname(), "localhost") && len(path) > 1 {
-			return unusable("names a socket, which nix-ready cannot use")
-		}
-		port = orDefault(port, "1080")
-	case "socks", "socks4", "socks4a":
-		return unusable("is a SOCKS4 proxy, which nix-ready cannot use: it can use http, https, socks5 and socks5h")
+	case "socks":
+		scheme, port = "socks4", orDefault(port, "1080")
 	default:
-		return unusable("has a scheme that is none of http, https, socks5 and socks5h")
+		return unusable("has a scheme that is none of http, https, socks, socks4, socks4a, socks5 and socks5h")
 	}
 	proxy := &url.URL{Scheme: scheme, Host: net.JoinHostPort(parsed.Hostname(), port)}
-	if user != "" || password != "" {
+	path, _ := upTo(rest, "?#")
+	if socket := unescaped(withoutDotSegments(path)); atLocalhost && len(socket) > 1 {
+		if strings.ContainsFunc(socket, isControl) {
+			return unusable("names a socket with a control character in its path")
+		}
+		proxy.Host, proxy.Path = "", socket
+	}
+	// curl sends a SOCKS proxy an empty login too.
+	if user != "" || password != "" || SpeaksSOCKS(proxy) && hasLogin {
 		proxy.User = url.UserPassword(user, password)
 	}
 	return proxy, nil
@@ -157,6 +162,27 @@ func upTo(text, stops string) (before, rest string) {
 		return text[:end], text[end:]
 	}
 	return text, ""
+}
+
+// withoutDotSegments drops the segments . and .. of a path as curl does, for which %2e is a dot too:
+// https://datatracker.ietf.org/doc/html/rfc3986#section-5.2.4
+func withoutDotSegments(path string) string {
+	var kept []string
+	segments := strings.Split(path, "/")[1:]
+	for at, segment := range segments {
+		switch strings.ReplaceAll(strings.ToLower(segment), "%2e", ".") {
+		case "..":
+			kept = kept[:max(len(kept)-1, 0)]
+			fallthrough
+		case ".":
+			if at == len(segments)-1 {
+				kept = append(kept, "")
+			}
+		default:
+			kept = append(kept, segment)
+		}
+	}
+	return "/" + strings.Join(kept, "/")
 }
 
 func orDefault(port, fallback string) string {
