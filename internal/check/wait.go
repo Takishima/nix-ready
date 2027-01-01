@@ -95,7 +95,7 @@ func repeat(ctx context.Context, look func(context.Context) (Report, error), lim
 }
 
 func nothingToWaitFor(report Report) bool {
-	ready := len(report.Missing)+len(report.Untrusted)+len(report.Unknown) == 0
+	ready := len(report.Missing)+len(report.Untrusted)+len(report.NoNARFile)+len(report.Unknown) == 0
 	return ready || slices.ContainsFunc(report.Unknown, func(failure Failure) bool { return cache.WillNotPass(failure.Err) })
 }
 

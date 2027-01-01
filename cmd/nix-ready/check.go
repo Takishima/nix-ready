@@ -38,11 +38,17 @@ it. Nix's daemon may trust other keys: it ignores the keys and the require-sigs
 that a user it does not trust sets for itself, and it reads secret key files
 that such a user cannot. Name its keys with --trusted-public-key then.
 
+A cache may hold the description of a path and not the NAR file with its
+content. With --nar-files a path is ready only when the cache that Nix would
+take it from has that file too. nix-ready asks for the first byte of the file:
+it learns that the file is there and not empty, not that it is whole.
+
 Flags:
 %s` + environmentUsage + `
 Exit codes:
   0  ready
-  1  not ready: a path is in no cache, or in none with a trusted signature
+  1  not ready: a path is in no cache, in none with a trusted signature, or
+     with --nar-files in none with its NAR file
   2  an error, also when a cache gave no answer about a path
 `
 	environmentUsage = `
@@ -57,8 +63,8 @@ Environment:
 )
 
 type checkFlags struct {
-	caches, resultFiles, allowMissing, trustedPublicKeys []string
-	fromStdin, outputsOnly, noCheckSigs, asJSON          bool
+	caches, resultFiles, allowMissing, trustedPublicKeys  []string
+	fromStdin, outputsOnly, noCheckSigs, narFiles, asJSON bool
 }
 
 // resultLine names its type, so that wait can print lines of other types before it.
@@ -67,6 +73,7 @@ type resultLine struct {
 	Status         string        `json:"status"`
 	Missing        []string      `json:"missing"`
 	Untrusted      []string      `json:"untrusted"`
+	NoNARFile      []string      `json:"noNarFile"`
 	AllowedMissing []string      `json:"allowedMissing"`
 	Unknown        []unknownPath `json:"unknown"`
 }
@@ -108,7 +115,8 @@ func (given *checkFlags) register(flags *pflag.FlagSet) {
 	flags.StringArrayVar(&given.resultFiles, "from-result", nil, "also take the outputs in this result `file` of nix-fast-build: "+
 		"those of each build, and of each evaluation that found them in a cache or in the store. "+
 		"A failed build or evaluation in the file is an error. The flag can be repeated")
-	flags.StringArrayVar(&given.allowMissing, "allow-missing", nil, "do not fail when no cache holds this `path`, or none with a trusted signature. "+
+	flags.StringArrayVar(&given.allowMissing, "allow-missing", nil, "do not fail when no cache holds this `path`, "+
+		"none with a trusted signature, or none with its NAR file. "+
 		"It is listed, and what it references is not checked. The flag can be repeated")
 	flags.BoolVar(&given.outputsOnly, "outputs-only", false, "check the paths without what they reference")
 	flags.StringArrayVar(&given.trustedPublicKeys, "trusted-public-key", nil, "trust this `key`, written name:key as in Nix's trusted-public-keys, "+
@@ -118,6 +126,7 @@ func (given *checkFlags) register(flags *pflag.FlagSet) {
 		"Without the flag, Nix's configuration decides, as the user who runs nix-ready has it: "+
 		"its trusted-public-keys and secret-key-files, or no signature at all where require-sigs is off")
 	flags.BoolVar(&given.noCheckSigs, "no-check-sigs", false, "take a path without a signature, as Nix does where require-sigs is off")
+	flags.BoolVar(&given.narFiles, "nar-files", false, "also ask each cache that Nix would take a path from for the path's NAR file")
 }
 
 func (c cli) printReportAndExitCode(report check.Report, asJSON bool) int {
@@ -131,7 +140,7 @@ func (c cli) printReportAndExitCode(report check.Report, asJSON bool) int {
 	switch {
 	case len(report.Unknown) > 0:
 		return c.fail(fmt.Errorf("%s not be looked up", count(len(report.Unknown), "path could", "paths could")))
-	case len(report.Missing)+len(report.Untrusted) > 0:
+	case status(report) == "notReady":
 		return 1
 	}
 	return 0
@@ -194,6 +203,7 @@ func (c cli) checkRequest(ctx context.Context, given checkFlags, paths []string)
 		OutputsOnly:    given.outputsOnly,
 		AcceptUnsigned: given.noCheckSigs || !settings.RequireSigs,
 		Keys:           trust.NewKeys(settings.TrustedPublicKeys, settings.SecretKeyFiles, os.ReadFile),
+		NARFiles:       given.narFiles,
 	}
 	if ownKeys != nil {
 		request.AcceptUnsigned, request.Keys = false, ownKeys
@@ -218,7 +228,7 @@ func status(report check.Report) string {
 	switch {
 	case len(report.Unknown) > 0:
 		return "unknown"
-	case len(report.Missing)+len(report.Untrusted) > 0:
+	case len(report.Missing)+len(report.Untrusted)+len(report.NoNARFile) > 0:
 		return "notReady"
 	}
 	return "ready"
@@ -230,6 +240,7 @@ func printJSON(stdout io.Writer, report check.Report) error {
 		Status:         status(report),
 		Missing:        append([]string{}, report.Missing...),
 		Untrusted:      append([]string{}, report.Untrusted...),
+		NoNARFile:      append([]string{}, report.NoNARFile...),
 		AllowedMissing: append([]string{}, report.MissingOnPurpose...),
 		Unknown:        []unknownPath{},
 	}
@@ -271,6 +282,9 @@ func printText(stdout io.Writer, report check.Report) error {
 	for _, path := range report.Untrusted {
 		lines = append(lines, line{path, "untrusted " + path})
 	}
+	for _, path := range report.NoNARFile {
+		lines = append(lines, line{path, "no NAR file " + path})
+	}
 	for _, path := range report.MissingOnPurpose {
 		lines = append(lines, line{path, "missing on purpose " + path})
 	}
@@ -301,6 +315,9 @@ func notReady(report check.Report) []string {
 	}
 	if untrusted := len(report.Untrusted); untrusted > 0 {
 		kinds = append(kinds, count(untrusted, "path has", "paths have")+" no trusted signature")
+	}
+	if noNARFile := len(report.NoNARFile); noNARFile > 0 {
+		kinds = append(kinds, count(noNARFile, "path has", "paths have")+" no NAR file")
 	}
 	return kinds
 }
