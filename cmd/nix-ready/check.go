@@ -27,18 +27,19 @@ that it references. A path is a store path, a path below one, or a link to one,
 such as ./result. Flags may stand before or after the paths.
 
 Flags:
-%s
+%s` + environmentUsage + `
+Exit codes:
+  0  ready
+  1  not ready: a path is in no cache
+  2  an error, also when a cache gave no answer about a path
+`
+	environmentUsage = `
 Environment:
   http_proxy, https_proxy, all_proxy, no_proxy
       A cache over HTTP or HTTPS is asked through the proxy that these name,
       by the rules of curl, which asks for Nix. All but http_proxy are also
       read in capitals. Unlike curl, nix-ready offers a SOCKS5 proxy no
       login with GSSAPI.
-
-Exit codes:
-  0  ready
-  1  not ready: a path is in no cache
-  2  an error, also when a cache gave no answer about a path
 `
 	usageWidth = 80
 )
@@ -68,16 +69,7 @@ func (c cli) check(ctx context.Context, args []string) int {
 		_, _ = fmt.Fprintf(c.stderr, checkUsage, flags.FlagUsagesWrapped(usageWidth))
 	}
 	var given checkFlags
-	flags.StringArrayVar(&given.caches, "cache", nil, "ask the cache at this `url`, which starts with http://, https:// or file://. "+
-		"Repeat the flag for more caches: they are asked in Nix's order, by priority and then as given. "+
-		"Without the flag, the substituters of Nix's configuration are asked, as the user who runs nix-ready has them")
-	flags.BoolVar(&given.fromStdin, "stdin", false, "also read paths from standard input, separated by white space")
-	flags.StringArrayVar(&given.resultFiles, "from-result", nil, "also take the outputs in this result `file` of nix-fast-build: "+
-		"those of each build, and of each evaluation that found them in a cache or in the store. "+
-		"A failed build or evaluation in the file is an error. The flag can be repeated")
-	flags.StringArrayVar(&given.allowMissing, "allow-missing", nil, "do not fail when no cache holds this `path`. "+
-		"It is listed, and what it references is not checked. The flag can be repeated")
-	flags.BoolVar(&given.outputsOnly, "outputs-only", false, "check the paths without what they reference")
+	given.register(flags)
 	flags.BoolVar(&given.asJSON, "json", false, "print the result as one line of JSON")
 	if exitCode, parsed := c.parse(flags, args); !parsed {
 		return exitCode
@@ -91,9 +83,26 @@ func (c cli) check(ctx context.Context, args []string) int {
 	if err != nil {
 		return c.fail(err)
 	}
+	return c.printReportAndExitCode(report, given.asJSON)
+}
 
+// register leaves out --json, which each command describes itself.
+func (given *checkFlags) register(flags *pflag.FlagSet) {
+	flags.StringArrayVar(&given.caches, "cache", nil, "ask the cache at this `url`, which starts with http://, https:// or file://. "+
+		"Repeat the flag for more caches: they are asked in Nix's order, by priority and then as given. "+
+		"Without the flag, the substituters of Nix's configuration are asked, as the user who runs nix-ready has them")
+	flags.BoolVar(&given.fromStdin, "stdin", false, "also read paths from standard input, separated by white space")
+	flags.StringArrayVar(&given.resultFiles, "from-result", nil, "also take the outputs in this result `file` of nix-fast-build: "+
+		"those of each build, and of each evaluation that found them in a cache or in the store. "+
+		"A failed build or evaluation in the file is an error. The flag can be repeated")
+	flags.StringArrayVar(&given.allowMissing, "allow-missing", nil, "do not fail when no cache holds this `path`. "+
+		"It is listed, and what it references is not checked. The flag can be repeated")
+	flags.BoolVar(&given.outputsOnly, "outputs-only", false, "check the paths without what they reference")
+}
+
+func (c cli) printReportAndExitCode(report check.Report, asJSON bool) int {
 	printReport := printText
-	if given.asJSON {
+	if asJSON {
 		printReport = printJSON
 	}
 	if err := printReport(c.stdout, report); err != nil {
@@ -179,6 +188,10 @@ func printJSON(stdout io.Writer, report check.Report) error {
 	return json.NewEncoder(stdout).Encode(line)
 }
 
+func unknownLine(failure check.Failure) string {
+	return "unknown " + failure.Path + ": " + strings.ReplaceAll(failure.Err.Error(), "\n", "; ")
+}
+
 func printText(stdout io.Writer, report check.Report) error {
 	type line struct{ path, text string }
 	var lines []line
@@ -189,7 +202,7 @@ func printText(stdout io.Writer, report check.Report) error {
 		lines = append(lines, line{path, "missing on purpose " + path})
 	}
 	for _, failure := range report.Unknown {
-		lines = append(lines, line{failure.Path, "unknown " + failure.Path + ": " + strings.ReplaceAll(failure.Err.Error(), "\n", "; ")})
+		lines = append(lines, line{failure.Path, unknownLine(failure)})
 	}
 	slices.SortFunc(lines, func(a, b line) int { return cmp.Compare(a.path, b.path) })
 
