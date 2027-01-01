@@ -8,6 +8,8 @@ import (
 	"net/http"
 	"net/url"
 	"slices"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/Takishima/nix-ready/internal/proxy"
@@ -16,8 +18,11 @@ import (
 const (
 	maxAttempts     = 5
 	firstRetryDelay = 100 * time.Millisecond
-	requestTimeout  = time.Minute
-	maxRedirects    = 10
+	// Nix's defaults for filetransfer-retry-delay-rate-limited and filetransfer-retry-max-delay.
+	firstRetryDelayWhenLimited = 5 * time.Second
+	maxRetryDelay              = time.Minute
+	requestTimeout             = time.Minute
+	maxRedirects               = 10
 	// As in http.DefaultTransport.
 	idleTimeout        = 90 * time.Second
 	maxIdleConnections = 100
@@ -29,7 +34,12 @@ var (
 	errRedirectWithLogin = errors.New("a redirect to an address with a login is not followed")
 )
 
-type transient struct{ error }
+// transient is a failure that may pass.
+type transient struct {
+	error
+	cacheLimitsRequests bool
+	retryAfter          time.Duration
+}
 
 type chosenProxy struct{}
 
@@ -61,10 +71,13 @@ func (c *Client) overHTTP(cache *url.URL) fetcher {
 			switch {
 			case !errors.As(err, &failure):
 				return content, answer, err
+			case failure.retryAfter > maxRetryDelay:
+				return nil, 0, fmt.Errorf("%w, and the cache asks to wait %.0f seconds, where a lookup waits %.0f at most",
+					failure.error, failure.retryAfter.Round(time.Second).Seconds(), maxRetryDelay.Seconds())
 			case attempt == maxAttempts:
 				return nil, 0, fmt.Errorf("%w, at attempt %d of %d", failure.error, attempt, maxAttempts)
 			}
-			if err := c.sleep(ctx, firstRetryDelay<<(attempt-1)); err != nil {
+			if err := c.sleep(ctx, failure.delayAfter(attempt)); err != nil {
 				return nil, 0, &url.Error{Op: "Get", URL: address.String(), Err: err}
 			}
 		}
@@ -92,7 +105,8 @@ func (c *Client) get(ctx context.Context, address *url.URL) ([]byte, answer, err
 	default:
 		err := failure(fmt.Errorf("HTTP status %d", response.StatusCode))
 		if mayPassLater(response.StatusCode) {
-			return nil, 0, transient{err}
+			limitsRequests := response.StatusCode == http.StatusTooManyRequests || response.StatusCode == http.StatusServiceUnavailable
+			return nil, 0, transient{err, limitsRequests, retryAfter(response.Header, time.Now())}
 		}
 		return nil, 0, err
 	}
@@ -199,7 +213,31 @@ func transientUnlessFinal(err error) error {
 	case errors.As(err, &unusable):
 		return err
 	}
-	return transient{err}
+	return transient{error: err}
+}
+
+// delayAfter follows computeRetryDelayMs in Nix's filetransfer.cc with its jitter off,
+// which only makes a wait shorter.
+func (t transient) delayAfter(attempt int) time.Duration {
+	first := firstRetryDelay
+	if t.cacheLimitsRequests {
+		first = firstRetryDelayWhenLimited
+	}
+	return max(t.retryAfter, first<<(attempt-1))
+}
+
+// retryAfter reads the header as Nix does: the last line that is a number of seconds or a
+// date counts. Of the dates that curl reads for Nix, it reads the three forms of HTTP.
+func retryAfter(header http.Header, now time.Time) time.Duration {
+	var wait time.Duration
+	for _, value := range header.Values("Retry-After") {
+		if seconds, err := strconv.ParseUint(strings.TrimPrefix(value, "+"), 10, 32); err == nil {
+			wait = time.Duration(seconds) * time.Second
+		} else if date, err := http.ParseTime(value); err == nil {
+			wait = max(0, date.Sub(now))
+		}
+	}
+	return wait
 }
 
 func sleep(ctx context.Context, delay time.Duration) error {
