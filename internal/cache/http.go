@@ -29,9 +29,9 @@ const (
 )
 
 var (
-	errTooManyRedirects  = fmt.Errorf("stopped after %d redirects", maxRedirects)
-	errBadRedirect       = errors.New("a redirect to an address that is not an http or https URL")
-	errRedirectWithLogin = errors.New("a redirect to an address with a login is not followed")
+	errTooManyRedirects  = lastingf("stopped after %d redirects", maxRedirects)
+	errBadRedirect       = lastingf("a redirect to an address that is not an http or https URL")
+	errRedirectWithLogin = lastingf("a redirect to an address with a login is not followed")
 )
 
 // transient is a failure that may pass.
@@ -63,6 +63,12 @@ type askedToWait struct {
 }
 
 func (a askedToWait) Unwrap() error { return a.error }
+
+type httpStatus int
+
+func (status httpStatus) Error() string {
+	return fmt.Sprintf("HTTP status %d", int(status))
+}
 
 type tunnelRefused int
 
@@ -111,12 +117,12 @@ func (c *Client) get(ctx context.Context, address *url.URL) ([]byte, answer, err
 	case http.StatusForbidden:
 		return nil, forbidden, nil
 	default:
-		err := failure(fmt.Errorf("HTTP status %d", response.StatusCode))
-		if mayPassLater(response.StatusCode) {
-			limitsRequests := response.StatusCode == http.StatusTooManyRequests || response.StatusCode == http.StatusServiceUnavailable
-			return nil, 0, transient{err, limitsRequests, retryAfter(response.Header, time.Now())}
+		err := failure(httpStatus(response.StatusCode))
+		if WillNotPass(err) {
+			return nil, 0, err
 		}
-		return nil, 0, err
+		limitsRequests := response.StatusCode == http.StatusTooManyRequests || response.StatusCode == http.StatusServiceUnavailable
+		return nil, 0, transient{err, limitsRequests, retryAfter(response.Header, time.Now())}
 	}
 	content, err := readWhole(response.Body)
 	if err != nil {
@@ -124,7 +130,7 @@ func (c *Client) get(ctx context.Context, address *url.URL) ([]byte, answer, err
 	}
 	// Nix does not ask again for an answer that it cannot decode.
 	if content, err = decode(content, response.Header.Values("Content-Encoding")); err != nil {
-		return nil, 0, failure(err)
+		return nil, 0, failure(lasting{err})
 	}
 	return content, found, nil
 }
@@ -210,15 +216,11 @@ func mayPassLater(status int) bool {
 	return status >= 500
 }
 
-// Like Nix, it tries a lost connection again, and neither a timeout nor a redirect it does not follow.
+// Like Nix, a lookup does not try a timeout again, although a later lookup may get an answer.
 // Unlike Nix, it does not try a proxy variable again that it cannot use.
 func transientUnlessFinal(err error) error {
-	var unusable *proxy.VariableError
-	final := []error{context.Canceled, context.DeadlineExceeded, errTimedOut, errTooManyRedirects, errBadRedirect, errRedirectWithLogin, errTooLarge}
-	switch {
-	case slices.ContainsFunc(final, func(target error) bool { return errors.Is(err, target) }):
-		return err
-	case errors.As(err, &unusable):
+	outOfTime := []error{context.Canceled, context.DeadlineExceeded, errTimedOut}
+	if WillNotPass(err) || slices.ContainsFunc(outOfTime, func(target error) bool { return errors.Is(err, target) }) {
 		return err
 	}
 	return transient{error: err}

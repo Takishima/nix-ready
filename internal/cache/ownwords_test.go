@@ -104,7 +104,7 @@ func TestAnErrorHoldsNothingThatAProxySent(t *testing.T) {
 		"SOCKS that refuses to connect":   {"http://cache.example.org", "socks5h://%s", "\x05\x00\x05\x02\x00\x03\x06s3cret\x00\x00", proxy.SOCKSError("refused the connection with code 2")},
 		"SOCKS that hangs up":             {"http://cache.example.org", "socks5h://%s", "\x05", errCutShort},
 		"no TLS, for a proxy over HTTPS":  {"http://cache.example.org", "https://%s", "s3cret\r\n", errNoConnection},
-		"a tunnel that is refused":        {"https://cache.example.org", "http://%s", "HTTP/1.1 407 s3cret\r\n\r\n", tunnelRefused(407)},
+		"a tunnel that is refused":        {"https://cache.example.org", "http://%s", "HTTP/1.1 502 s3cret\r\n\r\n", tunnelRefused(502)},
 	} {
 		t.Run(name, func(t *testing.T) {
 			address := sending(t, test.answer)

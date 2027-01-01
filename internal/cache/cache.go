@@ -31,7 +31,7 @@ const (
 	skipAfterFailure    = time.Minute
 )
 
-var errTooLarge = fmt.Errorf("the file is larger than %d bytes", maxFileSize)
+var errTooLarge = lastingf("the file is larger than %d bytes", maxFileSize)
 
 type Client struct {
 	storeDir    storepath.Dir
@@ -109,7 +109,7 @@ func (c *Client) Open(ctx context.Context, address string) (*Cache, error) {
 	location, err := url.Parse(address)
 	if err != nil || location.Opaque != "" {
 		// Such an address may hold a password where url.Parse finds none, so the error leaves it out.
-		return nil, errors.New("the address of a cache is not a URL of the form scheme://host/path")
+		return nil, lastingf("the address of a cache is not a URL of the form scheme://host/path")
 	}
 	hasLogin := location.User != nil
 	settings := location.Query()
@@ -118,31 +118,32 @@ func (c *Client) Open(ctx context.Context, address string) (*Cache, error) {
 	cache := &Cache{client: c, address: location.String()}
 	switch {
 	case hasLogin:
-		return nil, fmt.Errorf("%s: a login in the address of a cache is not read: it belongs in the netrc file %s", cache.address, c.netrcFile)
+		return nil, lastingf("%s: a login in the address of a cache is not read: it belongs in the netrc file %s", cache.address, c.netrcFile)
 	case (location.Scheme == "http" || location.Scheme == "https") && location.Hostname() != "":
 		cache.fetch = c.skippedAfterAFailure(cache.address, c.overHTTP(location))
 	case location.Scheme == "file" && location.Host == "" && filepath.IsAbs(location.Path):
 		cache.fetch = fromFolder(location.Path)
 	default:
-		return nil, fmt.Errorf("%s is not the address of a cache: it starts with none of http://host, https://host and file:///", cache.address)
+		return nil, lastingf("%s is not the address of a cache: it starts with none of http://host, https://host and file:///", cache.address)
 	}
 
 	cacheInfo, answer, err := cache.read(ctx, cacheInfoFile)
 	switch {
 	case err != nil:
 		return nil, err
+	// Neither of the two is an error that will not pass: the first upload to a new cache writes the file.
 	case answer == forbidden:
 		return nil, fmt.Errorf("%s refuses to send %s", cache.address, cacheInfoFile)
 	case answer == missing && location.Scheme != "file":
 		return nil, fmt.Errorf("%s has no %s, so it is not a binary cache", cache.address, cacheInfoFile)
 	}
 	if cache.priority, err = readCacheInfo(string(cacheInfo), c.storeDir); err != nil {
-		return nil, fmt.Errorf("%s: %w", cache.address, err)
+		return nil, lastingf("%s: %w", cache.address, err)
 	}
 	if inAddress := settings["priority"]; len(inAddress) > 0 {
 		priority, err := strconv.ParseInt(inAddress[0], 10, 32)
 		if err != nil {
-			return nil, fmt.Errorf("%s: the priority %q in the address is not a number of 32 bits", cache.address, inAddress[0])
+			return nil, lastingf("%s: the priority %q in the address is not a number of 32 bits", cache.address, inAddress[0])
 		}
 		cache.priority = int(priority)
 	}
@@ -164,7 +165,7 @@ func (c *Cache) Lookup(ctx context.Context, path storepath.Path) (narinfo.Info, 
 	}
 	info, err := narinfo.Parse(c.client.storeDir, string(text))
 	if err != nil {
-		return narinfo.Info{}, false, fmt.Errorf("%s in %s: %w", file, c.address, err)
+		return narinfo.Info{}, false, lastingf("%s in %s: %w", file, c.address, err)
 	}
 	if info.StorePath != path {
 		return narinfo.Info{}, false, nil
@@ -213,7 +214,7 @@ func (c *Client) skippedAfterAFailure(address string, fetch fetcher) fetcher {
 			// A lookup that was in flight does not prolong the skip, unless its cache names a later time.
 			if now := time.Now(); !now.Before(skip.until) || namesATime && now.Add(lasts).After(skip.until) {
 				skip.until = now.Add(lasts)
-				skip.err = fmt.Errorf("%s is not asked again for %.0f seconds after an error: %w", address, lasts.Round(time.Second).Seconds(), err)
+				skip.err = notAsked{fmt.Errorf("%s is not asked again for %.0f seconds after an error: %v", address, lasts.Round(time.Second).Seconds(), err)}
 			}
 		}
 		return content, answer, err
