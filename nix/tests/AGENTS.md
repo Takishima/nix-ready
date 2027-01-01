@@ -9,6 +9,7 @@ NixOS VM tests. `default.nix` turns every other `*.nix` file in this directory i
 | `smoke.nix` | Tests the harness itself. The one to copy |
 | `check.nix` | `nix-ready check` with the node's Nix, a cache that `nix copy` fills, and two proxies |
 | `nix-fast-build-*.nix` | What nix-fast-build does today, one behaviour per file |
+| `nix-fast-build-publisher.nix` | Also `nix-ready wait` behind the build, with the publisher that uploads late |
 | `nix-fast-build-fixed.patch` | The fix for SIGTERM that `default.nix` adds to upstream's build |
 | `nix-fast-build-upload-filter.patch` | The flag `--upload-filter` that `default.nix` adds to upstream's build |
 | `remembered-miss.nix` | A consumer's Nix that asked a cache too early: it fails with Nix's defaults and fetches with [`narinfo-cache-negative-ttl = 0`](https://nix.dev/manual/nix/latest/command-ref/conf-file.html#conf-narinfo-cache-negative-ttl) |
