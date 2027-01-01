@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -174,6 +176,33 @@ func TestCheckAsksACacheThroughTheProxyOfTheEnvironment(t *testing.T) {
 	code, stdout, stderr := invoke(t, nix, "", "check", "--cache", "http://cache.example.org", cache.in(app))
 
 	wantOutcome(t, code, stdout, stderr, 0, "ready\n", "")
+}
+
+func TestCheckLogsNothingThatACacheSendsUnasked(t *testing.T) {
+	var logged bytes.Buffer
+	log.SetOutput(&logged)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+	hungUp := make(chan struct{})
+	cache := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/nix-cache-info" {
+			io.WriteString(w, "StoreDir: /nix/store\n")
+			return
+		}
+		connection, _, _ := w.(http.Hijacker).Hijack()
+		defer connection.Close()
+		io.WriteString(connection, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\ns3cret")
+		io.Copy(io.Discard, connection)
+		close(hungUp)
+	}))
+	t.Cleanup(cache.Close)
+
+	code, _, _ := invoke(t, standIn{storeDir: "/nix/store"}, "", "check", "--cache", cache.URL, "/nix/store/"+app)
+	// Go logs before it hangs up.
+	<-hungUp
+
+	if code != 1 || logged.Len() != 0 {
+		t.Errorf("exit code = %d, and Go's logger wrote %q, want 1 and nothing", code, logged.String())
+	}
 }
 
 func TestCheckExitsWithTwoWhenTheProxyCannotBeUsed(t *testing.T) {

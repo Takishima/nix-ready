@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"os/exec"
 	"time"
@@ -43,6 +44,8 @@ func main() {
 }
 
 func (c cli) run(ctx context.Context, args []string) int {
+	// Go's HTTP client logs what a server sends on an idle connection.
+	log.SetOutput(io.Discard)
 	flags := pflag.NewFlagSet("nix-ready", pflag.ContinueOnError)
 	// The flags after a command are that command's.
 	flags.SetInterspersed(false)
