@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"path"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 )
@@ -24,6 +25,13 @@ type Path struct {
 	baseName string
 }
 
+// ParseError quotes Text whole, however long it is.
+type ParseError struct{ Text, Problem string }
+
+func (e *ParseError) Error() string {
+	return strconv.Quote(e.Text) + " " + e.Problem
+}
+
 // ParseDir takes the directory in the form that Nix prints it in, and cleans nothing.
 func ParseDir(dir string) (Dir, error) {
 	if !path.IsAbs(dir) || path.Clean(dir) != dir {
@@ -36,14 +44,14 @@ func ParseDir(dir string) (Dir, error) {
 func (d Dir) Parse(path string) (Path, error) {
 	inStore, found := strings.CutPrefix(path, d.withSlash())
 	if !found {
-		return Path{}, fmt.Errorf("%q is not a store path: it is not in %s", path, d)
+		return Path{}, &ParseError{path, fmt.Sprintf("is not a store path: it is not in %s", d)}
 	}
 	baseName, below, isBelow := strings.Cut(inStore, "/")
 	if err := checkBaseName(baseName); err != nil {
-		return Path{}, fmt.Errorf("%q is not a store path: %w", path, err)
+		return Path{}, &ParseError{path, "is not a store path: " + err.Error()}
 	}
 	if isBelow {
-		return Path{}, fmt.Errorf("%q is not a store path: %q follows the name", path, "/"+below)
+		return Path{}, &ParseError{path, "is not a store path: " + strconv.Quote("/"+below) + " follows the name"}
 	}
 	return Path{baseName}, nil
 }
@@ -59,7 +67,7 @@ func (d Dir) withSlash() string {
 
 func ParseBaseName(baseName string) (Path, error) {
 	if err := checkBaseName(baseName); err != nil {
-		return Path{}, fmt.Errorf("%q is not the base name of a store path: %w", baseName, err)
+		return Path{}, &ParseError{baseName, "is not the base name of a store path: " + err.Error()}
 	}
 	return Path{baseName}, nil
 }
