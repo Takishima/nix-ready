@@ -4,17 +4,17 @@ NixOS VM tests. `default.nix` turns every other `*.nix` file in this directory i
 
 | File | What it is |
 |---|---|
-| `default.nix` | The harness: the wiring, and the settings every node gets |
+| `default.nix` | The harness: the wiring, the settings every node gets, and the key pair of the cache |
 | `harness/jobs.nix` | The jobs a test builds inside the VM |
 | `smoke.nix` | Tests the harness itself. The one to copy |
-| `check.nix` | `nix-ready check` with the node's Nix, a cache that `nix copy` fills, two proxies, and a cache that asks to wait |
+| `check.nix` | `nix-ready check` with the node's Nix, a cache that `nix copy` fills and signs, two proxies, and a cache that asks to wait |
 | `nix-fast-build-*.nix` | What nix-fast-build does today, one behaviour per file |
 | `nix-fast-build-publisher.nix` | Also `nix-ready wait` behind the build, with the publisher that uploads late |
 | `nix-fast-build-fixed.patch` | The fix for SIGTERM that `default.nix` adds to upstream's build |
 | `nix-fast-build-upload-filter.patch` | The flag `--upload-filter` that `default.nix` adds to upstream's build |
 | `remembered-miss.nix` | A consumer's Nix that asked a cache too early: it fails with Nix's defaults and fetches with [`narinfo-cache-negative-ttl = 0`](https://nix.dev/manual/nix/latest/command-ref/conf-file.html#conf-narinfo-cache-negative-ttl) |
 
-A test is a [`runNixOSTest`](https://nixos.org/manual/nixpkgs/unstable/#tester-runNixOSTest) module: `name`, `nodes`, `testScript`. It also gets `package`, `jobs` (the path of `harness/jobs.nix`), `cache` (the URL of a binary cache inside the VM, empty until the test uploads to it) and three builds of nix-fast-build: `nix-fast-build-upstream`, `nix-fast-build-fixed` and `nix-fast-build-upload-filter`.
+A test is a [`runNixOSTest`](https://nixos.org/manual/nixpkgs/unstable/#tester-runNixOSTest) module: `name`, `nodes`, `testScript`. It also gets `package`, `jobs` (the path of `harness/jobs.nix`), `cache` (the URL of a binary cache inside the VM, empty until the test uploads to it), `signingCache` (that URL for an upload) and three builds of nix-fast-build: `nix-fast-build-upstream`, `nix-fast-build-fixed` and `nix-fast-build-upload-filter`.
 
 ## Tests run offline
 
@@ -32,6 +32,15 @@ The test script runs as root, and root [uses the store directly](https://nix.dev
 ## Keep Nix's default settings
 
 Users run Nix with its defaults, so a test under other settings shows nothing about them. A node changes a Nix setting only when the test is about that setting. For a `nix` subcommand, pass `--extra-experimental-features nix-command` on the command line and leave `nix.conf` alone.
+
+## An upload is signed
+
+Nix [takes a path from a cache only with a signature by a trusted key](https://nix.dev/manual/nix/latest/command-ref/conf-file.html#conf-require-sigs), and `nix-ready` says ready only for what Nix would take.
+
+- Upload to `signingCache`: `nix copy --to '${signingCache}'`, in quotes, because the address has a `?`. It is `cache` with [`secret-key`](https://nix.dev/manual/nix/latest/store/types/local-binary-cache-store.html#store-local-binary-cache-store-secret-key), so Nix signs what it copies there. Read from `cache`.
+- Every node lists the public half in [`trusted-public-keys`](https://nix.dev/manual/nix/latest/command-ref/conf-file.html#conf-trusted-public-keys), as a consumer does for its cache. `require-sigs` keeps its default.
+- The secret half stands in `default.nix`, as in the [harmonia test of nixpkgs](https://github.com/NixOS/nixpkgs/blob/08188e72276848880a783b2a36619fe3766f3173/nixos/tests/harmonia.nix). No machine outside a test VM trusts it. Never use it elsewhere.
+- A content-addressed path, such as one from `nix-store --add`, needs no signature. `remembered-miss.nix` uploads such paths.
 
 ## A subtest states one promise
 

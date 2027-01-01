@@ -1,9 +1,10 @@
-# nix-ready check, with the node's Nix, a cache that `nix copy` fills, two proxies,
-# a cache that asks to wait and a result file that nix-fast-build writes.
+# nix-ready check, with the node's Nix, a cache that `nix copy` fills and signs, two
+# proxies, a cache that asks to wait and a result file that nix-fast-build writes.
 {
   lib,
   jobs,
   cache,
+  signingCache,
   nix-fast-build-upstream,
   ...
 }:
@@ -62,7 +63,7 @@
         assert out == f"missing {dependent}\nnot ready: 1 path is in no cache\n", out
 
     with subtest("check says ready once the cache holds the closure"):
-        machine.succeed(f"{nix} copy --to ${cache} {dependent}")
+        machine.succeed(f"{nix} copy --to '${signingCache}' {dependent}")
         out = machine.succeed(f"{check} --cache ${cache} {dependent}")
         assert out == "ready\n", out
 
