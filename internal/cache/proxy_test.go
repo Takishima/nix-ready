@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/Takishima/nix-ready/internal/proxy"
+	"github.com/Takishima/nix-ready/internal/trust"
 )
 
 // fakeProxy answers a forwarded request as a cache that holds hello, joins a tunnel to the
@@ -95,7 +96,7 @@ func startProxy(t *testing.T, through http.Handler) string {
 
 func clientThrough(t *testing.T, proxies proxy.Variables) (*Client, *[]time.Duration) {
 	t.Helper()
-	client, delays := withoutWaits(NewClient("/nix/store", "", proxies))
+	client, delays := withoutWaits(NewClient("/nix/store", "", proxies, trust.Policy{}))
 	t.Cleanup(client.transport.CloseIdleConnections)
 	t.Cleanup(client.socks.CloseIdleConnections)
 	return client, delays

@@ -21,6 +21,7 @@ import (
 	"github.com/Takishima/nix-ready/internal/narinfo"
 	"github.com/Takishima/nix-ready/internal/proxy"
 	"github.com/Takishima/nix-ready/internal/storepath"
+	"github.com/Takishima/nix-ready/internal/trust"
 	"github.com/Takishima/nix-ready/internal/untrusted"
 )
 
@@ -38,6 +39,7 @@ type Client struct {
 	storeDir    storepath.Dir
 	netrcFile   string
 	proxies     proxy.Variables
+	policy      trust.Policy
 	transport   *http.Transport
 	socks       *http.Transport
 	timeout     time.Duration
@@ -53,6 +55,7 @@ type Cache struct {
 	address  string
 	fetch    fetcher
 	priority int
+	trusted  bool
 }
 
 type fetcher func(ctx context.Context, file string) ([]byte, answer, error)
@@ -66,12 +69,13 @@ const (
 )
 
 // NewClient goes without credentials when it cannot read the netrc file, as curl does.
-func NewClient(storeDir storepath.Dir, netrcFile string, proxies proxy.Variables) *Client {
+func NewClient(storeDir storepath.Dir, netrcFile string, proxies proxy.Variables, policy trust.Policy) *Client {
 	netrc, _ := os.ReadFile(netrcFile)
 	client := &Client{
 		storeDir:  storeDir,
 		netrcFile: netrcFile,
 		proxies:   proxies,
+		policy:    policy,
 		// http.DefaultTransport would read the environment itself, and pick a proxy by Go's rules.
 		transport: &http.Transport{
 			Proxy:       func(request *http.Request) (*url.URL, error) { return proxyOf(request.Context()), nil },
@@ -152,6 +156,15 @@ func (c *Client) Open(ctx context.Context, address string) (*Cache, error) {
 		}
 		cache.priority = int(priority)
 	}
+	if inAddress, set := settings["trusted"]; set {
+		switch inAddress {
+		case "true", "yes", "1":
+			cache.trusted = true
+		case "false", "no", "0":
+		default:
+			return nil, lastingf("%s: the setting trusted=%q in the address is none of true, yes, 1, false, no and 0", cache.address, inAddress)
+		}
+	}
 	return cache, nil
 }
 
@@ -197,6 +210,19 @@ func (c *Cache) Lookup(ctx context.Context, path storepath.Path) (narinfo.Info, 
 		return narinfo.Info{}, false, nil
 	}
 	return info, true, nil
+}
+
+// Accepts says whether Nix would take the path of a narinfo from this cache: an address with
+// trusted=true stands for the signature that the path would need.
+func (c *Cache) Accepts(info narinfo.Info) (bool, error) {
+	accepted, err := c.client.policy.Accepts(c.client.storeDir, info, c.trusted)
+	if err != nil {
+		err = fmt.Errorf("%s.narinfo in %s: %w", info.StorePath.Hash(), c.address, err)
+		if !trust.Unsettled(err) {
+			err = lasting{err}
+		}
+	}
+	return accepted, err
 }
 
 func (c *Cache) read(ctx context.Context, file string) ([]byte, answer, error) {

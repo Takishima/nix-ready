@@ -18,6 +18,7 @@ import (
 	"github.com/Takishima/nix-ready/internal/cache"
 	"github.com/Takishima/nix-ready/internal/proxy"
 	"github.com/Takishima/nix-ready/internal/storepath"
+	"github.com/Takishima/nix-ready/internal/trust"
 )
 
 const (
@@ -118,7 +119,8 @@ func newWalker(t *testing.T, outputsOnly bool, roots []string, caches ...*fakeCa
 	for _, fake := range caches {
 		addresses = append(addresses, fake.address)
 	}
-	return NewWalker(cache.NewClient("/nix/store", "", proxy.Variables{}), addresses, storePaths(t, roots...), outputsOnly)
+	client := cache.NewClient("/nix/store", "", proxy.Variables{}, trust.Policy{AcceptUnsigned: true})
+	return NewWalker(client, addresses, storePaths(t, roots...), outputsOnly)
 }
 
 func storePaths(t *testing.T, baseNames ...string) []storepath.Path {
@@ -390,7 +392,8 @@ func TestTheWalkerKeepsNoNarinfoInMemory(t *testing.T) {
 		}
 	}))
 	t.Cleanup(server.Close)
-	walker := NewWalker(cache.NewClient("/nix/store", "", proxy.Variables{}), []string{server.URL}, storePaths(t, roots...), false)
+	client := cache.NewClient("/nix/store", "", proxy.Variables{}, trust.Policy{AcceptUnsigned: true})
+	walker := NewWalker(client, []string{server.URL}, storePaths(t, roots...), false)
 	before := heapInUse()
 
 	result, err := walker.Walk(t.Context())
