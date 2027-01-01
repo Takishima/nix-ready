@@ -54,6 +54,8 @@ A VM test [asks its builder for the `kvm` and `nixos-test` features](https://git
 
 The test driver [gives a VM 300 seconds to reach its shell](https://github.com/NixOS/nixpkgs/blob/08188e72276848880a783b2a36619fe3766f3173/nixos/lib/test-driver/src/test_driver/machine/__init__.py#L1410-L1422), and no setting raises that. In software on nixbuild.net a boot with one CPU took 190 to 260 seconds, and once more than 300. So every node has two, through [`virtualisation.cores`](https://github.com/NixOS/nixpkgs/blob/08188e72276848880a783b2a36619fe3766f3173/nixos/modules/virtualisation/qemu-vm.nix#L545-L553), and each new test file adds one more boot to that check.
 
+With two CPUs a boot took about 150 seconds there, and more than 300 on the slowest builders. So on aarch64-linux a node's CPU is `max` with [`pauth=off`](https://www.qemu.org/docs/master/system/arm/cpu-features.html#tcg-vcpu-features): without pointer authentication a boot takes about 130 seconds. A builder 2.3 times slower than most then still passes the limit. The slowest one seen was 2.5 times slower. `smoke.nix` fails when the guest has pointer authentication.
+
 ## A node starts only what a test uses
 
 On aarch64-linux the boot is the longest part of a test, so `default.nix` turns off for every node what no test uses:

@@ -39,6 +39,9 @@ let
         # In software, a boot with one CPU can pass the test driver's limit.
         virtualisation.cores = 2;
 
+        # Pointer authentication is slow in software.
+        virtualisation.qemu.options = lib.mkIf stdenv.hostPlatform.isAarch64 [ "-cpu max,pauth=off" ];
+
         # No test uses these, and in software each makes the boot longer.
         networking.firewall.enable = lib.mkDefault false;
         security.enableWrappers = lib.mkDefault false;

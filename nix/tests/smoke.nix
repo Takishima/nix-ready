@@ -54,6 +54,12 @@
         status, out = machine.execute("ls /run/wrappers/bin 2>&1")
         assert status != 0, out
 
+    with subtest("the CPU has no pointer authentication"):
+        # An aarch64 kernel lists HWCAP_PACA as `paca`:
+        # https://docs.kernel.org/arch/arm64/elf_hwcaps.html
+        cpuinfo = machine.succeed("cat /proc/cpuinfo")
+        assert "paca" not in cpuinfo.split(), cpuinfo
+
     with subtest("a job builds"):
         job = machine.succeed("nix-build ${jobs} -A hello --no-out-link").strip()
         hello = machine.succeed(f"cat {job}")
