@@ -12,6 +12,7 @@
   nodes.machine = { };
 
   testScript = ''
+    import inspect
     import json
     import socket
 
@@ -51,6 +52,10 @@
         # https://docs.kernel.org/arch/arm64/elf_hwcaps.html
         cpuinfo = machine.succeed("cat /proc/cpuinfo")
         assert "paca" not in cpuinfo.split(), cpuinfo
+
+    with subtest("the test driver waits 600 seconds for the shell"):
+        connect = inspect.getsource(machine.connect)
+        assert "range(20)" in connect and "select(timeout=30)" in connect, connect
 
     with subtest("a job builds"):
         job = machine.succeed("nix-build ${jobs} -A hello --no-out-link").strip()

@@ -2,7 +2,7 @@
 {
   lib,
   stdenv,
-  testers,
+  pkgs,
   package,
   nix-fast-build-upstream,
 }:
@@ -10,6 +10,17 @@ let
   nix-fast-build-fixed = nix-fast-build-upstream.overrideAttrs (old: {
     patches = old.patches or [ ] ++ [ ./nix-fast-build-fixed.patch ];
   });
+
+  # In software a slow builder needs more than the test driver's 10 rounds of 30 seconds.
+  waitLongerForShell = _: prev: {
+    nixos-test-driver = prev.nixos-test-driver.overrideAttrs (old: {
+      postPatch = old.postPatch or "" + ''
+        substituteInPlace test_driver/machine/__init__.py \
+          --replace-fail 'for _ in range(10):' 'for _ in range(20):'
+      '';
+    });
+  };
+  inherit (pkgs.extend waitLongerForShell) testers;
 
   run =
     file:
