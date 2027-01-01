@@ -24,11 +24,11 @@ import (
 // fakeProxy answers a forwarded request as a cache that holds hello, joins a tunnel to the
 // server at tunnelTo, and records each request with the login it brought for the proxy.
 type fakeProxy struct {
-	tunnelTo      string
-	refuseTunnels bool
-	neverAnswers  bool
-	mu            sync.Mutex
-	seen          []string
+	tunnelTo          string
+	refuseTunnelsWith int
+	neverAnswers      bool
+	mu                sync.Mutex
+	seen              []string
 }
 
 func (p *fakeProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -40,8 +40,8 @@ func (p *fakeProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		<-r.Context().Done()
 	case r.Method != http.MethodConnect:
 		asCache(w, r)
-	case p.refuseTunnels:
-		w.WriteHeader(http.StatusProxyAuthRequired)
+	case p.refuseTunnelsWith != 0:
+		w.WriteHeader(p.refuseTunnelsWith)
 	default:
 		client, _, err := w.(http.Hijacker).Hijack()
 		if err != nil {
@@ -408,10 +408,14 @@ func TestARedirectIsAskedThroughTheProxyOfItsOwnHost(t *testing.T) {
 }
 
 func TestAProxyThatFailsIsAnErrorThatNamesIt(t *testing.T) {
-	for name, test := range map[string]struct{ cache, proxy string }{
-		"a lost connection, for a cache over HTTP":  {"http://cache.example.org", startProxy(t, http.HandlerFunc(hangUp))},
-		"a lost connection, for a cache over HTTPS": {"https://cache.example.org", startProxy(t, http.HandlerFunc(hangUp))},
-		"a tunnel that the proxy refuses":           {"https://cache.example.org", startProxy(t, &fakeProxy{refuseTunnels: true})},
+	for name, test := range map[string]struct {
+		cache, proxy string
+		wantRetries  int
+	}{
+		"a lost connection, for a cache over HTTP":  {"http://cache.example.org", startProxy(t, http.HandlerFunc(hangUp)), 4},
+		"a lost connection, for a cache over HTTPS": {"https://cache.example.org", startProxy(t, http.HandlerFunc(hangUp)), 4},
+		"a tunnel that the proxy cannot open":       {"https://cache.example.org", startProxy(t, &fakeProxy{refuseTunnelsWith: http.StatusBadGateway}), 4},
+		"a tunnel that the proxy refuses":           {"https://cache.example.org", startProxy(t, &fakeProxy{refuseTunnelsWith: http.StatusProxyAuthRequired}), 0},
 	} {
 		t.Run(name, func(t *testing.T) {
 			client, delays := clientThrough(t, proxy.Variables{All: proxy.Variable{Name: "ALL_PROXY", Value: test.proxy}})
@@ -421,8 +425,8 @@ func TestAProxyThatFailsIsAnErrorThatNamesIt(t *testing.T) {
 			if err == nil || !strings.Contains(err.Error(), test.cache+"/"+cacheInfoFile) || !strings.Contains(err.Error(), `through the proxy "`+test.proxy+`": `) {
 				t.Errorf("Open gave the error %v, want one that names the file and the proxy %s", err, test.proxy)
 			}
-			if len(*delays) != 4 {
-				t.Errorf("Open tried again %d times, want 4", len(*delays))
+			if len(*delays) != test.wantRetries {
+				t.Errorf("Open tried again %d times, want %d", len(*delays), test.wantRetries)
 			}
 		})
 	}
@@ -464,7 +468,7 @@ func TestAProxyVariableThatCannotBeUsedIsNotTriedAgain(t *testing.T) {
 }
 
 func TestATunnelThatTheProxyRefusesIsAnErrorWithItsStatusAlone(t *testing.T) {
-	refusing := startProxy(t, &fakeProxy{refuseTunnels: true})
+	refusing := startProxy(t, &fakeProxy{refuseTunnelsWith: http.StatusProxyAuthRequired})
 	client, _ := clientThrough(t, proxy.Variables{HTTPS: proxy.Variable{Name: "https_proxy", Value: refusing}})
 
 	_, err := client.Open(t.Context(), "https://cache.example.org")
