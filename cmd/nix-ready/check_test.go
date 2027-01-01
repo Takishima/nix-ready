@@ -47,7 +47,13 @@ func (s standIn) run(_ context.Context, program string, _ ...string) ([]byte, er
 	type setting struct {
 		Value any `json:"value"`
 	}
-	return json.Marshal(map[string]setting{"substituters": {s.substituters}, "netrc-file": {s.netrcFile}})
+	return json.Marshal(map[string]setting{
+		"substituters":        {s.substituters},
+		"netrc-file":          {s.netrcFile},
+		"require-sigs":        {true},
+		"trusted-public-keys": {[]string{}},
+		"secret-key-files":    {[]string{}},
+	})
 }
 
 type fileCache struct {
