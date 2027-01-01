@@ -46,6 +46,14 @@
         substituters = machine.succeed(f"{nix} config show substituters")
         assert substituters.strip() == "", substituters
 
+    with subtest("the node has no firewall"):
+        status, out = machine.execute("systemctl cat firewall.service 2>&1")
+        assert status != 0, out
+
+    with subtest("the node has no setuid wrappers"):
+        status, out = machine.execute("ls /run/wrappers/bin 2>&1")
+        assert status != 0, out
+
     with subtest("a job builds"):
         job = machine.succeed("nix-build ${jobs} -A hello --no-out-link").strip()
         hello = machine.succeed(f"cat {job}")

@@ -38,6 +38,10 @@ let
 
         # In software, a boot with one CPU can pass the test driver's limit.
         virtualisation.cores = 2;
+
+        # No test uses these, and in software each makes the boot longer.
+        networking.firewall.enable = lib.mkDefault false;
+        security.enableWrappers = lib.mkDefault false;
       };
 
       _module.args = {

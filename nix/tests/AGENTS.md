@@ -54,6 +54,15 @@ A VM test [asks its builder for the `kvm` and `nixos-test` features](https://git
 
 The test driver [gives a VM 300 seconds to reach its shell](https://github.com/NixOS/nixpkgs/blob/08188e72276848880a783b2a36619fe3766f3173/nixos/lib/test-driver/src/test_driver/machine/__init__.py#L1410-L1422), and no setting raises that. In software on nixbuild.net a boot with one CPU took 190 to 260 seconds, and once more than 300. So every node has two, through [`virtualisation.cores`](https://github.com/NixOS/nixpkgs/blob/08188e72276848880a783b2a36619fe3766f3173/nixos/modules/virtualisation/qemu-vm.nix#L545-L553), and each new test file adds one more boot to that check.
 
+## A node starts only what a test uses
+
+On aarch64-linux the boot is the longest part of a test, so `default.nix` turns off for every node what no test uses:
+
+- The [firewall](https://github.com/NixOS/nixpkgs/blob/08188e72276848880a783b2a36619fe3766f3173/nixos/modules/services/networking/firewall.nix#L73-L81). No test counts on a closed port.
+- The [setuid wrappers](https://github.com/NixOS/nixpkgs/blob/08188e72276848880a783b2a36619fe3766f3173/nixos/modules/security/wrappers/default.nix#L187-L204), `sudo` among them. The test script runs as root.
+
+A test that needs one of them turns it on in its own node. Add a setting to this list only with the boot time it saves, and with a subtest for it in `smoke.nix`. These two save about 5 seconds of a boot on nixbuild.net.
+
 ## Check before committing
 
 1. On x86_64-linux with `/dev/kvm`: `nix build .#checks.x86_64-linux.vm-<name> -L` passes.
