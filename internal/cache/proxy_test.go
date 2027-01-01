@@ -323,24 +323,6 @@ func TestAnHTTPSCacheIsAskedOverHTTP2ThroughASOCKSProxy(t *testing.T) {
 	}
 }
 
-func TestASpellingOfAHostThatNoProxyDoesNotNameIsAskedThroughTheSOCKSProxy(t *testing.T) {
-	server := fakeCache(t, respond(200, helloNarinfo))
-	_, port, _ := net.SplitHostPort(server.Listener.Addr().String())
-	through, address := startSOCKS(t, "tcp", server.Listener.Addr().String())
-	client, _ := clientThrough(t, proxy.Variables{
-		All:     proxy.Variable{Name: "all_proxy", Value: "socks5h://" + address},
-		NoProxy: proxy.Variable{Name: "no_proxy", Value: "localhost"},
-	})
-
-	open(t, client, "http://localhost:"+port)
-	// The full-width l makes another spelling of localhost, and Go keeps one pool for the two.
-	open(t, client, "http://\uff4cocalhost:"+port)
-
-	if got, want := through.requests(), []string{"login none, to localhost, port " + port}; !slices.Equal(got, want) {
-		t.Errorf("the proxy was asked for %q, want %q", got, want)
-	}
-}
-
 func TestASOCKSProxyThatNeverAnswersIsLeftWhenTheRequestTimesOut(t *testing.T) {
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {

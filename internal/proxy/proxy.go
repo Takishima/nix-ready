@@ -9,6 +9,8 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+
+	"github.com/Takishima/nix-ready/internal/host"
 )
 
 // Variables holds the proxy variables of an environment. The zero value names no proxy.
@@ -77,11 +79,11 @@ func (v Variable) address() (*url.URL, error) {
 		scheme, rest = strings.ToLower(found[1]), rest[len(found[0]):]
 	}
 	authority, rest := upTo(rest, "/?#")
-	login, host, hasLogin := strings.Cut(authority, "@")
+	login, hostAndPort, hasLogin := strings.Cut(authority, "@")
 	if !hasLogin {
-		login, host = "", authority
+		login, hostAndPort = "", authority
 	}
-	parsed, err := url.Parse("//" + host)
+	parsed, err := host.ParseAddress("//" + hostAndPort)
 	// For curl, a SOCKS proxy at localhost with a path is a socket, and that path may hold an @.
 	atLocalhost := strings.HasPrefix(scheme, "socks") && err == nil && strings.EqualFold(parsed.Hostname(), "localhost")
 	switch {
@@ -90,7 +92,7 @@ func (v Variable) address() (*url.URL, error) {
 	case strings.Contains(rest, "@") && !atLocalhost:
 		// What stands before it is the start of a login more often than a host.
 		return unusable("has an @ after a /, a ? or a #, which a login holds as %2F, %3F or %23")
-	case err != nil, strings.Contains(host, "@"), nameWithColon(host, parsed):
+	case err != nil, strings.Contains(hostAndPort, "@"), nameWithColon(hostAndPort, parsed):
 		return unusable("cannot be read as an address")
 	case parsed.Hostname() == "":
 		return unusable("names no host")
@@ -111,7 +113,7 @@ func (v Variable) address() (*url.URL, error) {
 	case port != "":
 		port = strconv.FormatUint(number, 10)
 	// Without a scheme, curl refuses a colon that no port follows.
-	case found == nil && strings.HasSuffix(host, ":"):
+	case found == nil && strings.HasSuffix(hostAndPort, ":"):
 		return unusable("has a port that is no number from 0 to 65535")
 	}
 	switch scheme {

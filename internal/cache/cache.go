@@ -17,6 +17,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Takishima/nix-ready/internal/host"
 	"github.com/Takishima/nix-ready/internal/narinfo"
 	"github.com/Takishima/nix-ready/internal/proxy"
 	"github.com/Takishima/nix-ready/internal/storepath"
@@ -106,7 +107,7 @@ func NewClient(storeDir storepath.Dir, netrcFile string, proxies proxy.Variables
 // Open checks nix-cache-info as BinaryCacheStore::init does in Nix's binary-cache-store.cc.
 // Unlike Nix, it never writes the file.
 func (c *Client) Open(ctx context.Context, address string) (*Cache, error) {
-	location, err := url.Parse(address)
+	location, err := host.ParseAddress(address)
 	if err != nil || location.Opaque != "" {
 		// Such an address may hold a password where url.Parse finds none, so the error leaves it out.
 		return nil, lastingf("the address of a cache is not a URL of the form scheme://host/path")
