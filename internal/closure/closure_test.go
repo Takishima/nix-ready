@@ -120,7 +120,7 @@ func newWalker(t *testing.T, outputsOnly bool, roots []string, caches ...*fakeCa
 		addresses = append(addresses, fake.address)
 	}
 	client := cache.NewClient("/nix/store", "", proxy.Variables{}, trust.Policy{AcceptUnsigned: true})
-	return NewWalker(client, addresses, storePaths(t, roots...), outputsOnly)
+	return NewWalker(client, addresses, storePaths(t, roots...), Options{OutputsOnly: outputsOnly})
 }
 
 func storePaths(t *testing.T, baseNames ...string) []storepath.Path {
@@ -393,7 +393,7 @@ func TestTheWalkerKeepsNoNarinfoInMemory(t *testing.T) {
 	}))
 	t.Cleanup(server.Close)
 	client := cache.NewClient("/nix/store", "", proxy.Variables{}, trust.Policy{AcceptUnsigned: true})
-	walker := NewWalker(client, []string{server.URL}, storePaths(t, roots...), false)
+	walker := NewWalker(client, []string{server.URL}, storePaths(t, roots...), Options{})
 	before := heapInUse()
 
 	result, err := walker.Walk(t.Context())
