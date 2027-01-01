@@ -24,6 +24,7 @@ const usage = `Usage: nix-ready <command> [flags]
 
 Commands:
   check   say whether store paths are ready; "nix-ready check --help" says more
+  wait    wait until store paths are ready; "nix-ready wait --help" says more
 
 Flags:
 %s`
@@ -36,10 +37,12 @@ type cli struct {
 	stdout, stderr io.Writer
 	runNix         nixsettings.RunNix
 	getenv         func(string) string
+	// untilSignal returns a context that a signal to stop the program cancels.
+	untilSignal func(context.Context) (context.Context, context.CancelFunc)
 }
 
 func main() {
-	program := cli{os.Stdin, os.Stdout, os.Stderr, runNix(nixWaitDelay), os.Getenv}
+	program := cli{os.Stdin, os.Stdout, os.Stderr, runNix(nixWaitDelay), os.Getenv, untilSignal}
 	os.Exit(program.run(context.Background(), os.Args[1:]))
 }
 
@@ -65,6 +68,8 @@ func (c cli) run(ctx context.Context, args []string) int {
 		return 0
 	case !*showVersion && flags.Arg(0) == "check":
 		return c.check(ctx, flags.Args()[1:])
+	case !*showVersion && flags.Arg(0) == "wait":
+		return c.wait(ctx, flags.Args()[1:])
 	}
 	flags.Usage()
 	return 2

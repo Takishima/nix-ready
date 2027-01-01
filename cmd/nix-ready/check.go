@@ -119,7 +119,7 @@ func (c cli) printReportAndExitCode(report check.Report, asJSON bool) int {
 
 func (c cli) checkRequest(ctx context.Context, given checkFlags, paths []string) (check.Request, error) {
 	if given.fromStdin {
-		text, err := io.ReadAll(c.stdin)
+		text, err := readAll(ctx, c.stdin)
 		if err != nil {
 			return check.Request{}, fmt.Errorf("standard input: %w", err)
 		}
@@ -186,6 +186,25 @@ func printJSON(stdout io.Writer, report check.Report) error {
 		line.Unknown = append(line.Unknown, unknownPath{failure.Path, failure.Err.Error()})
 	}
 	return json.NewEncoder(stdout).Encode(line)
+}
+
+// readAll leaves a reader that does not end once the context is done: no context stops a read.
+func readAll(ctx context.Context, reader io.Reader) ([]byte, error) {
+	type outcome struct {
+		content []byte
+		err     error
+	}
+	read := make(chan outcome, 1)
+	go func() {
+		content, err := io.ReadAll(reader)
+		read <- outcome{content, err}
+	}()
+	select {
+	case done := <-read:
+		return done.content, done.err
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
 func unknownLine(failure check.Failure) string {
