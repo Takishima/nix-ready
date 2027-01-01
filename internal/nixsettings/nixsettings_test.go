@@ -11,7 +11,7 @@ import (
 const (
 	storeDirCommand = "nix-instantiate --eval --json --expr builtins.storeDir"
 	configCommand   = "nix --extra-experimental-features nix-command config show --json"
-	// One setting in full as Nix 2.35.4 prints it, then the two that Read takes.
+	// One setting in full as Nix 2.35.4 prints it, then the ones that Read takes.
 	shown = `{
   "allow-dirty": {
     "aliases": [],
@@ -22,8 +22,13 @@ const (
     "value": true
   },
   "netrc-file": {"aliases": [], "defaultValue": "/etc/nix/netrc", "value": "/etc/nix/netrc"},
-  "substituters": {"aliases": ["binary-caches"], "value": ["https://a.example/", "file:///cache"]}
+  "require-sigs": {"aliases": [], "defaultValue": true, "value": true},
+  "secret-key-files": {"aliases": [], "defaultValue": [], "value": ["/etc/nix/key.sec"]},
+  "substituters": {"aliases": ["binary-caches"], "value": ["https://a.example/", "file:///cache"]},
+  "trusted-public-keys": {"aliases": ["binary-cache-public-keys"], "value": ["a.example-1:YWJj", "b.example-1:ZGVm"]}
 }`
+	fewest = `{"netrc-file": {"value": "/n"}, "require-sigs": {"value": false}, "secret-key-files": {"value": []},
+		"substituters": {"value": []}, "trusted-public-keys": {"value": []}}`
 )
 
 type key struct{}
@@ -61,35 +66,52 @@ func TestRead(t *testing.T) {
 	if settings.NetrcFile != "/etc/nix/netrc" {
 		t.Errorf("NetrcFile = %q, want /etc/nix/netrc", settings.NetrcFile)
 	}
+	if !settings.RequireSigs {
+		t.Error("RequireSigs = false, want true")
+	}
+	if want := []string{"a.example-1:YWJj", "b.example-1:ZGVm"}; !slices.Equal(settings.TrustedPublicKeys, want) {
+		t.Errorf("TrustedPublicKeys = %q, want %q", settings.TrustedPublicKeys, want)
+	}
+	if want := []string{"/etc/nix/key.sec"}; !slices.Equal(settings.SecretKeyFiles, want) {
+		t.Errorf("SecretKeyFiles = %q, want %q", settings.SecretKeyFiles, want)
+	}
 }
 
-func TestReadTakesAnEmptyListOfSubstituters(t *testing.T) {
-	settings, err := read(map[string]string{
-		storeDirCommand: `"/nix/store"`,
-		configCommand:   `{"netrc-file": {"value": ""}, "substituters": {"value": []}}`,
-	})
-	if err != nil || len(settings.Substituters) != 0 {
-		t.Errorf("Read() = %+v, %v, want no substituter and no error", settings, err)
+func TestReadTakesEmptyListsAndSignaturesSwitchedOff(t *testing.T) {
+	settings, err := read(map[string]string{storeDirCommand: `"/nix/store"`, configCommand: fewest})
+	if err != nil || len(settings.Substituters) != 0 || len(settings.TrustedPublicKeys) != 0 || settings.RequireSigs {
+		t.Errorf("Read() = %+v, %v, want no substituter, no key, no signature required and no error", settings, err)
 	}
 }
 
 func TestReadFails(t *testing.T) {
-	const twoSettings = `{"netrc-file": {"value": "/n"}, "substituters": {"value": []}}`
+	with := func(setting, value string) string {
+		return strings.Replace(fewest, `"`+setting+`": {"value": `, `"`+setting+`": {"value": `+value+`, "defaultValue": `, 1)
+	}
+	without := func(setting string) string {
+		return strings.Replace(fewest, `"`+setting+`"`, `"another-setting"`, 1)
+	}
 	tests := []struct {
 		name, storeDir, config, wantInError string
 	}{
-		{"nix-instantiate fails", "", twoSettings, "nix-instantiate: exit status 1"},
+		{"nix-instantiate fails", "", fewest, "nix-instantiate: exit status 1"},
 		{"nix fails", `"/nix/store"`, "", "nix: exit status 1"},
-		{"the store directory is no string", `["/nix/store"]`, twoSettings, "nix-instantiate: json:"},
-		{"the store directory is not clean", `"/nix/store/"`, twoSettings, `nix-instantiate: "/nix/store/" is not a store directory`},
-		{"the store directory is relative", `"nix/store"`, twoSettings, `nix-instantiate: "nix/store" is not a store directory`},
+		{"the store directory is no string", `["/nix/store"]`, fewest, "nix-instantiate: json:"},
+		{"the store directory is not clean", `"/nix/store/"`, fewest, `nix-instantiate: "/nix/store/" is not a store directory`},
+		{"the store directory is relative", `"nix/store"`, fewest, `nix-instantiate: "nix/store" is not a store directory`},
 		{"the settings are no object", `"/nix/store"`, `[]`, "nix: json:"},
 		{"the settings are cut off", `"/nix/store"`, `{"netrc-file": {"value": "/n"}, "subst`, "nix: unexpected end of JSON input"},
-		{"no substituters", `"/nix/store"`, `{"netrc-file": {"value": "/n"}}`, "nix config show: it lists no setting substituters"},
-		{"no netrc-file", `"/nix/store"`, `{"substituters": {"value": []}}`, "nix config show: it lists no setting netrc-file"},
-		{"substituters without a value", `"/nix/store"`, `{"netrc-file": {"value": "/n"}, "substituters": {}}`, "nix config show: the setting substituters:"},
-		{"substituters as one string", `"/nix/store"`, `{"netrc-file": {"value": "/n"}, "substituters": {"value": "a b"}}`, "nix config show: the setting substituters: json:"},
-		{"netrc-file as a list", `"/nix/store"`, `{"netrc-file": {"value": []}, "substituters": {"value": []}}`, "nix config show: the setting netrc-file: json:"},
+		{"no substituters", `"/nix/store"`, without("substituters"), "nix config show: it lists no setting substituters"},
+		{"no netrc-file", `"/nix/store"`, without("netrc-file"), "nix config show: it lists no setting netrc-file"},
+		{"no require-sigs", `"/nix/store"`, without("require-sigs"), "nix config show: it lists no setting require-sigs"},
+		{"no trusted-public-keys", `"/nix/store"`, without("trusted-public-keys"), "nix config show: it lists no setting trusted-public-keys"},
+		{"no secret-key-files", `"/nix/store"`, without("secret-key-files"), "nix config show: it lists no setting secret-key-files"},
+		{"substituters without a value", `"/nix/store"`, strings.Replace(fewest, `"substituters": {"value": []}`, `"substituters": {}`, 1), "nix config show: the setting substituters:"},
+		{"substituters as one string", `"/nix/store"`, with("substituters", `"a b"`), "nix config show: the setting substituters: json:"},
+		{"netrc-file as a list", `"/nix/store"`, with("netrc-file", `[]`), "nix config show: the setting netrc-file: json:"},
+		{"require-sigs as a string", `"/nix/store"`, with("require-sigs", `"true"`), "nix config show: the setting require-sigs: json:"},
+		{"trusted-public-keys as one string", `"/nix/store"`, with("trusted-public-keys", `"a:b"`), "nix config show: the setting trusted-public-keys: json:"},
+		{"secret-key-files as one string", `"/nix/store"`, with("secret-key-files", `"/key"`), "nix config show: the setting secret-key-files: json:"},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {

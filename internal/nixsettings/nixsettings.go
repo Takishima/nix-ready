@@ -1,5 +1,5 @@
 // Package nixsettings reads what Nix holds for the user who runs it: the store directory, the
-// substituters and the netrc file.
+// substituters, the netrc file and what decides whether a path needs a signature.
 package nixsettings
 
 import (
@@ -15,6 +15,10 @@ type Settings struct {
 	StoreDir     storepath.Dir
 	Substituters []string
 	NetrcFile    string
+	// A path needs a signature by one of the keys, or by the public half of a secret key.
+	RequireSigs       bool
+	TrustedPublicKeys []string
+	SecretKeyFiles    []string
 }
 
 type config map[string]struct{ Value json.RawMessage }
@@ -43,6 +47,9 @@ func Read(ctx context.Context, run RunNix) (Settings, error) {
 	err = errors.Join(
 		shown.read("substituters", &settings.Substituters),
 		shown.read("netrc-file", &settings.NetrcFile),
+		shown.read("require-sigs", &settings.RequireSigs),
+		shown.read("trusted-public-keys", &settings.TrustedPublicKeys),
+		shown.read("secret-key-files", &settings.SecretKeyFiles),
 	)
 	if err != nil {
 		return Settings{}, err
