@@ -54,8 +54,6 @@ var (
 
 	longAgo = time.Unix(1, 0)
 
-	// lookUp and opensIPv6Sockets are replaced in tests.
-	lookUp           = host.LookUp
 	opensIPv6Sockets = sync.OnceValue(func() bool {
 		socket, err := syscall.Socket(syscall.AF_INET6, syscall.SOCK_DGRAM, 0)
 		if err == nil {
@@ -90,12 +88,18 @@ func SpeaksSOCKS(through *url.URL) bool {
 // DialSOCKS connects to target, a host and a port, through a SOCKS proxy as curl 8.24.0 does:
 // https://github.com/curl/curl/blob/curl-8_24_0/lib/socks.c
 func DialSOCKS(ctx context.Context, through *url.URL, target string) (net.Conn, error) {
+	return dialSOCKS(ctx, through, target, host.LookUp, opensIPv6Sockets())
+}
+
+type lookUpFunc func(ctx context.Context, network, name string) ([]netip.Addr, error)
+
+func dialSOCKS(ctx context.Context, through *url.URL, target string, lookUp lookUpFunc, ipv6Sockets bool) (net.Conn, error) {
 	host, portText, err := net.SplitHostPort(target)
 	port, notAPort := strconv.ParseUint(portText, 10, 16)
 	if err != nil || notAPort != nil {
 		return nil, &net.OpError{Op: "dial", Net: "tcp", Err: &net.AddrError{Err: "no host with a port", Addr: target}}
 	}
-	destinations, err := destinationsOf(ctx, through.Scheme, host)
+	destinations, err := destinationsOf(ctx, through.Scheme, host, lookUp, ipv6Sockets)
 	if err != nil {
 		return nil, err
 	}
@@ -108,7 +112,7 @@ func DialSOCKS(ctx context.Context, through *url.URL, target string) (net.Conn, 
 
 // destinationsOf looks the name up here for socks4 and socks5. Where IPv6 sockets open, socks5
 // gets an IPv6 address first and an IPv4 address second, for a proxy that cannot reach the first.
-func destinationsOf(ctx context.Context, scheme, host string) ([]destination, error) {
+func destinationsOf(ctx context.Context, scheme, host string, lookUp lookUpFunc, ipv6Sockets bool) ([]destination, error) {
 	address, err := netip.ParseAddr(host)
 	switch {
 	case scheme == "socks4a", scheme == "socks5h" && err != nil:
@@ -124,7 +128,7 @@ func destinationsOf(ctx context.Context, scheme, host string) ([]destination, er
 		found[i] = found[i].Unmap()
 	}
 	families := []func(netip.Addr) bool{netip.Addr.Is6, netip.Addr.Is4}
-	if scheme == "socks4" || !opensIPv6Sockets() {
+	if scheme == "socks4" || !ipv6Sockets {
 		families = families[1:]
 	}
 	var destinations []destination

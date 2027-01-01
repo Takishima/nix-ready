@@ -119,14 +119,9 @@ func soon(t *testing.T) context.Context {
 	return ctx
 }
 
-// lookingUp stands in for the resolver, on a machine that opens IPv6 sockets or on one that
-// does not: a name has the addresses listed for it.
-func lookingUp(t *testing.T, ipv6Sockets bool, names map[string][]string) {
-	t.Helper()
-	resolver, probe := lookUp, opensIPv6Sockets
-	t.Cleanup(func() { lookUp, opensIPv6Sockets = resolver, probe })
-	opensIPv6Sockets = func() bool { return ipv6Sockets }
-	lookUp = func(_ context.Context, _, host string) ([]netip.Addr, error) {
+// lookingUp stands in for the resolver: a name has the addresses listed for it.
+func lookingUp(names map[string][]string) lookUpFunc {
+	return func(_ context.Context, _, host string) ([]netip.Addr, error) {
 		var found []netip.Addr
 		for _, text := range names[host] {
 			found = append(found, netip.MustParseAddr(text))
@@ -139,7 +134,7 @@ func lookingUp(t *testing.T, ipv6Sockets bool, names map[string][]string) {
 }
 
 func TestDialSOCKSSendsWhatCurlSends(t *testing.T) {
-	lookingUp(t, true, map[string][]string{
+	resolver := lookingUp(map[string][]string{
 		"cache.test": {"192.0.2.7"},
 		"both.test":  {"192.0.2.7", "::ffff:192.0.2.8", "2001:db8::7"},
 		"six.test":   {"2001:db8::7"},
@@ -260,10 +255,10 @@ func TestDialSOCKSSendsWhatCurlSends(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			fake := startSOCKS(t, "tcp", test.script)
 
-			conn, err := DialSOCKS(soon(t), &url.URL{Scheme: test.scheme, Host: fake.address, User: test.login}, test.target)
+			conn, err := dialSOCKS(soon(t), &url.URL{Scheme: test.scheme, Host: fake.address, User: test.login}, test.target, resolver, true)
 
 			if err != nil {
-				t.Fatalf("DialSOCKS gave the error %v", err)
+				t.Fatalf("dialSOCKS gave the error %v", err)
 			}
 			defer conn.Close()
 			if got, want := fake.sent(), [][]string{test.want}; !reflect.DeepEqual(got, want) {
@@ -300,16 +295,16 @@ func TestDialSOCKSReachesAProxyOnASocket(t *testing.T) {
 
 func TestDialSOCKSAsksForTheIPv4AddressWhenTheProxyCannotReachTheIPv6One(t *testing.T) {
 	const cannotReachIPv6 = "\x05\x08\x00\x01\x00\x00\x00\x00\x00\x00"
-	lookingUp(t, true, map[string][]string{"both.test": {"192.0.2.7", "2001:db8::7"}, "six.test": {"2001:db8::7"}})
+	resolver := lookingUp(map[string][]string{"both.test": {"192.0.2.7", "2001:db8::7"}, "six.test": {"2001:db8::7"}})
 	forIPv6, forIPv4 := "\x05\x01\x00\x04"+ipv6+"\x00\x50", "\x05\x01\x00\x01"+ipv4+"\x00\x50"
 
 	t.Run("a name with both", func(t *testing.T) {
 		fake := startSOCKS(t, "tcp", []string{noLoginChosen, cannotReachIPv6}, []string{noLoginChosen, opened5})
 
-		conn, err := DialSOCKS(soon(t), &url.URL{Scheme: "socks5", Host: fake.address}, "both.test:80")
+		conn, err := dialSOCKS(soon(t), &url.URL{Scheme: "socks5", Host: fake.address}, "both.test:80", resolver, true)
 
 		if err != nil {
-			t.Fatalf("DialSOCKS gave the error %v", err)
+			t.Fatalf("dialSOCKS gave the error %v", err)
 		}
 		conn.Close()
 		if got, want := fake.sent(), [][]string{{withoutLogin, forIPv6}, {withoutLogin, forIPv4}}; !reflect.DeepEqual(got, want) {
@@ -329,10 +324,10 @@ func TestDialSOCKSAsksForTheIPv4AddressWhenTheProxyCannotReachTheIPv6One(t *test
 		t.Run(name, func(t *testing.T) {
 			fake := startSOCKS(t, "tcp", []string{noLoginChosen, test.answer}, []string{noLoginChosen, opened5})
 
-			_, err := DialSOCKS(soon(t), &url.URL{Scheme: "socks5", Host: fake.address}, test.target)
+			_, err := dialSOCKS(soon(t), &url.URL{Scheme: "socks5", Host: fake.address}, test.target, resolver, true)
 
 			if !errors.Is(err, test.want) || len(fake.sent()) != 1 {
-				t.Errorf("DialSOCKS gave the error %v over %d connections, want %q over one", err, len(fake.sent()), test.want)
+				t.Errorf("dialSOCKS gave the error %v over %d connections, want %q over one", err, len(fake.sent()), test.want)
 			}
 		})
 	}
@@ -354,15 +349,15 @@ func TestDialSOCKSTakesANameUnderLocalhostAsThisMachine(t *testing.T) {
 }
 
 func TestDialSOCKSAsksForNoIPv6AddressOnAMachineThatOpensNoIPv6Socket(t *testing.T) {
-	lookingUp(t, false, map[string][]string{"both.test": {"2001:db8::7", "192.0.2.7"}, "six.test": {"2001:db8::7"}})
+	resolver := lookingUp(map[string][]string{"both.test": {"2001:db8::7", "192.0.2.7"}, "six.test": {"2001:db8::7"}})
 
 	t.Run("a name with both", func(t *testing.T) {
 		fake := startSOCKS(t, "tcp", []string{noLoginChosen, opened5})
 
-		conn, err := DialSOCKS(soon(t), &url.URL{Scheme: "socks5", Host: fake.address}, "both.test:80")
+		conn, err := dialSOCKS(soon(t), &url.URL{Scheme: "socks5", Host: fake.address}, "both.test:80", resolver, false)
 
 		if err != nil {
-			t.Fatalf("DialSOCKS gave the error %v", err)
+			t.Fatalf("dialSOCKS gave the error %v", err)
 		}
 		conn.Close()
 		if got, want := fake.sent(), [][]string{{withoutLogin, "\x05\x01\x00\x01" + ipv4 + "\x00\x50"}}; !reflect.DeepEqual(got, want) {
@@ -372,11 +367,11 @@ func TestDialSOCKSAsksForNoIPv6AddressOnAMachineThatOpensNoIPv6Socket(t *testing
 	t.Run("a name with an IPv6 address alone", func(t *testing.T) {
 		fake := startSOCKS(t, "tcp")
 
-		_, err := DialSOCKS(soon(t), &url.URL{Scheme: "socks5", Host: fake.address}, "six.test:80")
+		_, err := dialSOCKS(soon(t), &url.URL{Scheme: "socks5", Host: fake.address}, "six.test:80", resolver, false)
 
 		var lookup *net.DNSError
 		if !errors.As(err, &lookup) || len(fake.sent()) != 0 {
-			t.Errorf("DialSOCKS gave the error %v over %d connections, want a DNSError over none", err, len(fake.sent()))
+			t.Errorf("dialSOCKS gave the error %v over %d connections, want a DNSError over none", err, len(fake.sent()))
 		}
 	})
 }
@@ -392,8 +387,27 @@ func TestOpensIPv6SocketsSaysWhatThisMachineDoes(t *testing.T) {
 	}
 }
 
+func TestDialSOCKSAsksForAnIPv6AddressOnlyWhereThisMachineOpensIPv6Sockets(t *testing.T) {
+	want := "\x05\x01\x00\x01\x7f\x00\x00\x01\x00\x50"
+	if socket, err := net.ListenPacket("udp6", "[::]:0"); err == nil {
+		socket.Close()
+		want = "\x05\x01\x00\x04" + string(netip.IPv6Loopback().AsSlice()) + "\x00\x50"
+	}
+	fake := startSOCKS(t, "tcp", []string{noLoginChosen, opened5})
+
+	conn, err := DialSOCKS(soon(t), &url.URL{Scheme: "socks5", Host: fake.address}, "cache.localhost:80")
+
+	if err != nil {
+		t.Fatalf("DialSOCKS gave the error %v", err)
+	}
+	conn.Close()
+	if got, want := fake.sent(), [][]string{{withoutLogin, want}}; !reflect.DeepEqual(got, want) {
+		t.Errorf("the proxy got %q, want %q", got, want)
+	}
+}
+
 func TestASOCKSProxyThatDoesNotOpenTheConnectionIsAnErrorInFixedWords(t *testing.T) {
-	lookingUp(t, true, map[string][]string{"cache.test": {"192.0.2.7"}})
+	resolver := lookingUp(map[string][]string{"cache.test": {"192.0.2.7"}})
 	const (
 		toCache   = "cache.test:80"
 		notSOCKS5 = "the SOCKS proxy did not answer as a SOCKS5 proxy"
@@ -430,11 +444,11 @@ func TestASOCKSProxyThatDoesNotOpenTheConnectionIsAnErrorInFixedWords(t *testing
 		t.Run(name, func(t *testing.T) {
 			fake := startSOCKS(t, "tcp", test.script)
 
-			_, err := DialSOCKS(soon(t), &url.URL{Scheme: test.scheme, Host: fake.address, User: test.login}, test.target)
+			_, err := dialSOCKS(soon(t), &url.URL{Scheme: test.scheme, Host: fake.address, User: test.login}, test.target, resolver, true)
 
 			var fixed SOCKSError
 			if !errors.As(err, &fixed) || err.Error() != test.want {
-				t.Errorf("DialSOCKS gave the error %v, want the SOCKSError %q", err, test.want)
+				t.Errorf("dialSOCKS gave the error %v, want the SOCKSError %q", err, test.want)
 			}
 			if got := fixed.WillNotPass(); got != test.lasts {
 				t.Errorf("WillNotPass() = %v for the error %v, want %v", got, err, test.lasts)
@@ -444,7 +458,7 @@ func TestASOCKSProxyThatDoesNotOpenTheConnectionIsAnErrorInFixedWords(t *testing
 }
 
 func TestDialSOCKSPassesOnAnErrorOfTheNetwork(t *testing.T) {
-	lookingUp(t, true, map[string][]string{"six.test": {"2001:db8::7"}})
+	resolver := lookingUp(map[string][]string{"six.test": {"2001:db8::7"}})
 	is := func(want error) func(error) bool {
 		return func(err error) bool { return errors.Is(err, want) }
 	}
@@ -474,10 +488,10 @@ func TestDialSOCKSPassesOnAnErrorOfTheNetwork(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			fake := startSOCKS(t, "tcp", test.script)
 
-			_, err := DialSOCKS(soon(t), &url.URL{Scheme: test.scheme, Host: fake.address}, test.target)
+			_, err := dialSOCKS(soon(t), &url.URL{Scheme: test.scheme, Host: fake.address}, test.target, resolver, true)
 
 			if !test.want(err) {
-				t.Errorf("DialSOCKS gave the error %v", err)
+				t.Errorf("dialSOCKS gave the error %v", err)
 			}
 		})
 	}
