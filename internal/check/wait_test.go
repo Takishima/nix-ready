@@ -3,6 +3,7 @@ package check
 import (
 	"context"
 	"errors"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -13,6 +14,9 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/Takishima/nix-ready/internal/trust"
+	"github.com/Takishima/nix-ready/internal/trust/trusttest"
 )
 
 // later changes a cache once the clock of a synctest bubble has moved on by after.
@@ -32,7 +36,7 @@ type look struct {
 // wait runs Wait and lists the looks that it reported, with paths as base names.
 func wait(ctx context.Context, cache fileCache, limit time.Duration, paths ...string) (Report, []look, error) {
 	var looks []look
-	request := Request{StoreDir: cache.storeDir, Caches: []string{cache.address()}}
+	request := Request{StoreDir: cache.storeDir, AcceptUnsigned: true, Caches: []string{cache.address()}}
 	for _, baseName := range paths {
 		request.Paths = append(request.Paths, cache.in(baseName))
 	}
@@ -79,6 +83,87 @@ func TestWaitLooksAfterLongerAndLongerPausesUntilThePathsAreReady(t *testing.T) 
 			t.Errorf("Wait took %v, want 1m31s", waited)
 		}
 	})
+}
+
+func TestWaitAsksAgainForAPathThatNoTrustedKeyHasSigned(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cache := newCache(t, "/nix/store")
+		cache.hold(app, lib)
+		later(2*time.Second, func() { cache.holdSigned(app, lib) })
+		later(5*time.Second, func() { cache.holdSigned(lib) })
+		request := Request{StoreDir: "/nix/store", Caches: []string{cache.address()}, Paths: []string{cache.in(app)}, Keys: trusting(trusttest.PublicKey)}
+		var untrusted, missing [][]string
+
+		report, err := Wait(t.Context(), request, time.Hour, func(progress Progress) error {
+			untrusted, missing = append(untrusted, progress.Untrusted), append(missing, progress.Missing)
+			return nil
+		})
+
+		if err != nil || len(report.Missing)+len(report.Untrusted)+len(report.Unknown) != 0 {
+			t.Errorf("Wait() = %+v, %v, want a report that is ready", report, err)
+		}
+		wantUntrusted := [][]string{{cache.in(app)}, {cache.in(app)}, nil}
+		wantMissing := [][]string{nil, nil, {cache.in(lib)}}
+		if !reflect.DeepEqual(untrusted, wantUntrusted) || !reflect.DeepEqual(missing, wantMissing) {
+			t.Errorf("the looks gave %q as untrusted and %q as missing, want %q and %q", untrusted, missing, wantUntrusted, wantMissing)
+		}
+	})
+}
+
+// Nix's daemon may trust the key that signed the path. Until then another signature may come.
+func TestWaitAsksAgainForASignatureThatAKeyFileOutOfReachMayCover(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cache := newCache(t, "/nix/store")
+		cache.write(app[:32]+".narinfo", cache.unsigned(app)+"Sig: other-1:AAAA\n")
+		later(2*time.Second, func() { cache.holdSigned(app) })
+		refused := func(file string) ([]byte, error) {
+			return nil, &fs.PathError{Op: "open", Path: file, Err: fs.ErrPermission}
+		}
+		keys := trust.NewKeys([]string{trusttest.PublicKey}, []string{"/etc/nix/key.sec"}, refused)
+		request := Request{StoreDir: "/nix/store", Caches: []string{cache.address()}, Paths: []string{cache.in(app)}, Keys: keys}
+		var unknown []string
+
+		report, err := Wait(t.Context(), request, time.Hour, func(progress Progress) error {
+			for _, failure := range progress.Unknown {
+				unknown = append(unknown, failure.Err.Error())
+			}
+			return nil
+		})
+
+		if err != nil || len(report.Missing)+len(report.Untrusted)+len(report.Unknown) != 0 {
+			t.Errorf("Wait() = %+v, %v, want a report that is ready", report, err)
+		}
+		want := app[:32] + ".narinfo in " + cache.address() + `: the key "other-1" signed it, and the secret key file /etc/nix/key.sec, which may hold that key, cannot be read`
+		if len(unknown) == 0 || slices.ContainsFunc(unknown, func(text string) bool { return text != want }) {
+			t.Errorf("the looks before the signature gave the errors %q, want %q at least once and nothing else", unknown, want)
+		}
+	})
+}
+
+func TestWaitEndsAtTheLookThatFindsThatAKeyIsDamaged(t *testing.T) {
+	for name, test := range map[string]struct{ uploadAfter, waits time.Duration }{
+		"the first look": {},
+		"a later look":   {uploadAfter: 2 * time.Second, waits: 3 * time.Second},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				cache := newCache(t, "/nix/store")
+				later(test.uploadAfter, func() { cache.holdSigned(app) })
+				synctest.Wait()
+				request := Request{StoreDir: "/nix/store", Caches: []string{cache.address()}, Paths: []string{cache.in(app)}, Keys: trusting("damaged")}
+				start := time.Now()
+
+				report, err := Wait(t.Context(), request, time.Hour, func(Progress) error { return nil })
+
+				if want := "public key 1 is not of the form <name>:<key in Base64>"; err == nil || err.Error() != want {
+					t.Errorf("Wait() = %+v, %v, want the error %q", report, err, want)
+				}
+				if waited := time.Since(start); waited != test.waits {
+					t.Errorf("Wait took %v, want %v: it ends at the first look after the upload", waited, test.waits)
+				}
+			})
+		})
+	}
 }
 
 func TestWaitLooksOnceMoreASecondBeforeTheTimeLimit(t *testing.T) {
@@ -276,7 +361,7 @@ func TestACacheThatWillNotOpenEndsTheWaitForAPathThatNoCacheHolds(t *testing.T) 
 					cache.hold(app)
 				}
 				forAnotherStore := newCache(t, "/gnu/store")
-				request := Request{StoreDir: "/nix/store", Caches: []string{forAnotherStore.address(), cache.address()}, Paths: []string{cache.in(app)}}
+				request := Request{StoreDir: "/nix/store", AcceptUnsigned: true, Caches: []string{forAnotherStore.address(), cache.address()}, Paths: []string{cache.in(app)}}
 				start := time.Now()
 
 				report, err := Wait(t.Context(), request, time.Hour, func(Progress) error { return nil })
@@ -402,7 +487,7 @@ func TestALookThatIsCutOffSaysWhetherItHadFoundAPath(t *testing.T) {
 			if found {
 				held.hold(app, lib)
 			}
-			looker, err := newLooker(Request{StoreDir: "/nix/store", Caches: []string{silentCache(t, held, cancel)}, Paths: []string{held.in(app)}})
+			looker, err := newLooker(Request{StoreDir: "/nix/store", AcceptUnsigned: true, Caches: []string{silentCache(t, held, cancel)}, Paths: []string{held.in(app)}})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -468,7 +553,7 @@ func TestALookThatFoundAPathAndIsStoppedGivesTheErrorOfItsContext(t *testing.T) 
 }
 
 func TestWaitFailsWhenTheTimeLimitPassesDuringTheFirstLook(t *testing.T) {
-	request := Request{StoreDir: "/nix/store", Caches: []string{silentCache(t, newCache(t, "/nix/store"), func() {})}, Paths: []string{"/nix/store/" + app}}
+	request := Request{StoreDir: "/nix/store", AcceptUnsigned: true, Caches: []string{silentCache(t, newCache(t, "/nix/store"), func() {})}, Paths: []string{"/nix/store/" + app}}
 
 	report, err := Wait(t.Context(), request, 50*time.Millisecond, func(Progress) error { return nil })
 
@@ -479,7 +564,7 @@ func TestWaitFailsWhenTheTimeLimitPassesDuringTheFirstLook(t *testing.T) {
 
 func TestWaitStopsWithItsContextDuringALook(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
-	request := Request{StoreDir: "/nix/store", Caches: []string{silentCache(t, newCache(t, "/nix/store"), cancel)}, Paths: []string{"/nix/store/" + app}}
+	request := Request{StoreDir: "/nix/store", AcceptUnsigned: true, Caches: []string{silentCache(t, newCache(t, "/nix/store"), cancel)}, Paths: []string{"/nix/store/" + app}}
 
 	report, err := Wait(ctx, request, time.Hour, func(Progress) error { return nil })
 
@@ -490,7 +575,7 @@ func TestWaitStopsWithItsContextDuringALook(t *testing.T) {
 
 func TestWaitStopsWhenItsProgressCannotBeReported(t *testing.T) {
 	cache := newCache(t, "/nix/store")
-	request := Request{StoreDir: "/nix/store", Caches: []string{cache.address()}, Paths: []string{cache.in(app)}}
+	request := Request{StoreDir: "/nix/store", AcceptUnsigned: true, Caches: []string{cache.address()}, Paths: []string{cache.in(app)}}
 	closed := errors.New("closed")
 
 	report, err := Wait(t.Context(), request, time.Hour, func(Progress) error { return closed })

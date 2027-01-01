@@ -53,10 +53,10 @@ func TestWaitPrintsEachLookAndThenTheResult(t *testing.T) {
 		{
 			name: "as JSON",
 			args: []string{"--json"},
-			wantStdout: `{"type":"progress","missingCount":1,"unknownCount":0,"nextLookSeconds":1}` + "\n" +
-				`{"type":"progress","missingCount":1,"unknownCount":0,"nextLookSeconds":2}` + "\n" +
-				`{"type":"progress","missingCount":1,"unknownCount":0,"nextLookSeconds":4}` + "\n" +
-				`{"type":"result","status":"ready","missing":[],"allowedMissing":[],"unknown":[]}` + "\n",
+			wantStdout: `{"type":"progress","missingCount":1,"untrustedCount":0,"unknownCount":0,"nextLookSeconds":1}` + "\n" +
+				`{"type":"progress","missingCount":1,"untrustedCount":0,"unknownCount":0,"nextLookSeconds":2}` + "\n" +
+				`{"type":"progress","missingCount":1,"untrustedCount":0,"unknownCount":0,"nextLookSeconds":4}` + "\n" +
+				`{"type":"result","status":"ready","missing":[],"untrusted":[],"allowedMissing":[],"unknown":[]}` + "\n",
 		},
 	}
 	for _, tt := range tests {
@@ -76,6 +76,65 @@ func TestWaitPrintsEachLookAndThenTheResult(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestWaitWaitsForASignatureByATrustedKey(t *testing.T) {
+	tests := []struct {
+		name       string
+		args       []string
+		wantStdout string
+	}{
+		{
+			name: "as text",
+			wantStdout: "waiting: 1 path has no trusted signature; next look in 1s\n" +
+				"waiting: 1 path is in no cache, 1 path has no trusted signature; next look in 2s\n" +
+				"ready\n",
+		},
+		{
+			name: "as JSON",
+			args: []string{"--json"},
+			wantStdout: `{"type":"progress","missingCount":0,"untrustedCount":1,"unknownCount":0,"nextLookSeconds":1}` + "\n" +
+				`{"type":"progress","missingCount":1,"untrustedCount":1,"unknownCount":0,"nextLookSeconds":2}` + "\n" +
+				`{"type":"result","status":"ready","missing":[],"untrusted":[],"allowedMissing":[],"unknown":[]}` + "\n",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				cache := newCache(t, "/nix/store")
+				cache.holdUnsigned(app)
+				later(500*time.Millisecond, func() {
+					cache.hold(app, lib, doc)
+					cache.holdUnsigned(lib)
+				})
+				later(2*time.Second, func() {
+					cache.hold(lib)
+					cache.hold(doc)
+				})
+				start := time.Now()
+
+				code, stdout, stderr := invoke(t, machine(cache), "", append([]string{"wait", cache.in(app)}, tt.args...)...)
+
+				wantOutcome(t, code, stdout, stderr, 0, tt.wantStdout, "")
+				if waited := time.Since(start); waited != 3*time.Second {
+					t.Errorf("wait took %v, want 3s", waited)
+				}
+			})
+		})
+	}
+}
+
+func TestWaitExitsWithOneWhenAPathIsStillUntrustedAtTheLastLookBeforeTheTimeLimit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cache := newCache(t, "/nix/store")
+		cache.holdUnsigned(app)
+
+		code, stdout, stderr := invoke(t, machine(cache), "", "wait", "--timeout", "2s", cache.in(app))
+
+		wantOutcome(t, code, stdout, stderr, 1,
+			"waiting: 1 path has no trusted signature; next look in 1s\n"+
+				"untrusted "+cache.in(app)+"\nnot ready: 1 path has no trusted signature\n", "")
+	})
 }
 
 func TestWaitExitsWithOneWhenAPathIsStillMissingAtTheLastLookBeforeTheTimeLimit(t *testing.T) {
@@ -101,7 +160,7 @@ func TestWaitPrintsAPauseThatTheTimeLimitShortenedInWholeSeconds(t *testing.T) {
 		want string
 	}{
 		"as text": {nil, "waiting: 1 path is in no cache; next look in 1s\n"},
-		"as JSON": {[]string{"--json"}, `{"type":"progress","missingCount":1,"unknownCount":0,"nextLookSeconds":1}` + "\n"},
+		"as JSON": {[]string{"--json"}, `{"type":"progress","missingCount":1,"untrustedCount":0,"unknownCount":0,"nextLookSeconds":1}` + "\n"},
 	}
 	for name, test := range tests {
 		t.Run(name, func(t *testing.T) {
@@ -159,8 +218,8 @@ func TestWaitExitsWithTwoWhenALookupStillFailsAtTheTimeLimit(t *testing.T) {
 			args: []string{"--json"},
 			wantStdout: func(unknown, missing, failure string) string {
 				first := fmt.Sprintf(`{"path":%q,"error":%q}`, unknown, failure)
-				return `{"type":"progress","missingCount":1,"unknownCount":1,"firstUnknown":` + first + `,"nextLookSeconds":1}` + "\n" +
-					fmt.Sprintf(`{"type":"result","status":"unknown","missing":[%q],"allowedMissing":[],"unknown":[`, missing) + first + "]}\n"
+				return `{"type":"progress","missingCount":1,"untrustedCount":0,"unknownCount":1,"firstUnknown":` + first + `,"nextLookSeconds":1}` + "\n" +
+					fmt.Sprintf(`{"type":"result","status":"unknown","missing":[%q],"untrusted":[],"allowedMissing":[],"unknown":[`, missing) + first + "]}\n"
 			},
 		},
 	}
@@ -239,11 +298,11 @@ func TestWaitTakesThePathsAndCachesOfCheck(t *testing.T) {
 
 		code, stdout, stderr := invoke(t, machine(empty), cache.in(app), args...)
 		wantOutcome(t, code, stdout, stderr, 1, ""+
-			`{"type":"progress","missingCount":1,"unknownCount":0,"nextLookSeconds":1}`+"\n"+
-			fmt.Sprintf(`{"type":"result","status":"notReady","missing":[%q],"allowedMissing":[%q],"unknown":[]}`+"\n", cache.in(doc), cache.in(lib)), "")
+			`{"type":"progress","missingCount":1,"untrustedCount":0,"unknownCount":0,"nextLookSeconds":1}`+"\n"+
+			fmt.Sprintf(`{"type":"result","status":"notReady","missing":[%q],"untrusted":[],"allowedMissing":[%q],"unknown":[]}`+"\n", cache.in(doc), cache.in(lib)), "")
 
 		code, stdout, stderr = invoke(t, machine(empty), cache.in(app), append(args, "--outputs-only")...)
-		wantOutcome(t, code, stdout, stderr, 0, `{"type":"result","status":"ready","missing":[],"allowedMissing":[],"unknown":[]}`+"\n", "")
+		wantOutcome(t, code, stdout, stderr, 0, `{"type":"result","status":"ready","missing":[],"untrusted":[],"allowedMissing":[],"unknown":[]}`+"\n", "")
 	})
 }
 
@@ -277,14 +336,17 @@ func TestWaitExplainsItsFlags(t *testing.T) {
 	if code != 0 || stdout != "" {
 		t.Errorf("exit code = %d, stdout = %q, want 0 and the help on standard error", code, stdout)
 	}
+	// Where a description wraps depends on the longest flag.
+	unwrapped := strings.Join(strings.Fields(stderr), " ")
 	for _, text := range []string{
 		"--cache url", "--stdin", "--from-result file", "--allow-missing path", "--outputs-only", "--json",
-		"--timeout duration", "(default 10m0s)", "http_proxy, https_proxy, all_proxy, no_proxy", "1  at the last look before the time limit",
+		"--trusted-public-key key", "--no-check-sigs", "or in none with a trusted signature",
+		"--timeout duration", "(default 10m0s)", "http_proxy, https_proxy, all_proxy, no_proxy", "1 at the last look before the time limit",
 		"starts before the time limit by 1 second", "while one as long as it still fits", "the look before it decides",
 		"for it that asking again does not change", "that was cut off had found a path: then the result is an error",
 		"during the first look or during a look that", "The time limit starts with the first look", "read to its end before that, however long it takes",
 	} {
-		if !strings.Contains(stderr, text) {
+		if !strings.Contains(unwrapped, text) {
 			t.Errorf("the help does not say %q:\n%s", text, stderr)
 		}
 	}

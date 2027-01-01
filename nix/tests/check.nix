@@ -1,5 +1,5 @@
-# nix-ready check, with the node's Nix, a cache that `nix copy` fills and signs, two
-# proxies, a cache that asks to wait and a result file that nix-fast-build writes.
+# nix-ready check, with the node's Nix, a cache that `nix copy` fills and signs, a path that
+# no key signed, two proxies, a cache that asks to wait and nix-fast-build's result file.
 {
   lib,
   jobs,
@@ -72,6 +72,32 @@
         assert status == 2 and out == "nix-ready: no cache to ask\n", out
         out = machine.succeed(f"{check} /tmp/result")
         assert out == "ready\n", out
+
+    hello = machine.succeed("nix-build ${jobs} -A hello --no-out-link").strip()
+    narinfo_of_hello = "${lib.removePrefix "file://" cache}/" + hello.removeprefix("/nix/store/")[:32] + ".narinfo"
+    machine.succeed(
+        f"{nix} copy --to '${signingCache}' {hello}",
+        f"nix-store --delete {hello}",
+        f"cp {narinfo_of_hello} /tmp/signed.narinfo",
+        f"sed -i '/^Sig: /d' {narinfo_of_hello}",
+    )
+
+    with subtest("check says not ready for a path that no trusted key signed, and Nix does not fetch it"):
+        status, out = machine.execute(f"{check} {hello}")
+        assert status == 1, out
+        assert out == f"untrusted {hello}\nnot ready: 1 path has no trusted signature\n", out
+        status, out = machine.execute(f"nix-store --realise {hello} 2>&1")
+        assert status != 0 and "no substituter that can build it" in out, out
+
+    with subtest("with --no-check-sigs, check says ready for that path"):
+        out = machine.succeed(f"{check} --no-check-sigs {hello}")
+        assert out == "ready\n", out
+
+    with subtest("check says ready once the narinfo has its signature, and Nix fetches the path"):
+        machine.succeed(f"cp /tmp/signed.narinfo {narinfo_of_hello}")
+        out = machine.succeed(f"{check} {hello}")
+        assert out == "ready\n", out
+        machine.succeed(f"nix-store --realise {hello}")
 
     with subtest("check asks a cache through the proxy of the environment, as Nix does"):
         machine.succeed("systemctl start nginx tinyproxy")
@@ -160,6 +186,7 @@
             "type": "result",
             "status": "notReady",
             "missing": [dependency],
+            "untrusted": [],
             "allowedMissing": [],
             "unknown": [],
         }, out

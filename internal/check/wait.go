@@ -23,6 +23,9 @@ type cutOffAfterFinding struct{ error }
 
 func (c cutOffAfterFinding) Unwrap() error { return c.error }
 
+// damagedKeys is the error of a look at which a path first needed a key. No later look changes it.
+type damagedKeys struct{ error }
+
 // Progress is what a look found, when another look follows it after NextLook.
 type Progress struct {
 	Report
@@ -48,8 +51,13 @@ func repeat(ctx context.Context, look func(context.Context) (Report, error), lim
 	for pause := firstPause; ; pause = min(2*pause, longestPause) {
 		started := time.Now()
 		report, err := look(withinLimit)
-		var found cutOffAfterFinding
+		var (
+			found cutOffAfterFinding
+			keys  damagedKeys
+		)
 		switch {
+		case errors.As(err, &keys):
+			return Report{}, err
 		case err != nil && ctx.Err() != nil:
 			return Report{}, ctx.Err()
 		case err != nil && before == nil:
@@ -87,7 +95,7 @@ func repeat(ctx context.Context, look func(context.Context) (Report, error), lim
 }
 
 func nothingToWaitFor(report Report) bool {
-	ready := len(report.Missing)+len(report.Unknown) == 0
+	ready := len(report.Missing)+len(report.Untrusted)+len(report.Unknown) == 0
 	return ready || slices.ContainsFunc(report.Unknown, func(failure Failure) bool { return cache.WillNotPass(failure.Err) })
 }
 
