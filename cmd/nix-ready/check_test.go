@@ -15,6 +15,9 @@ import (
 	"strings"
 	"testing"
 	"testing/iotest"
+
+	"github.com/Takishima/nix-ready/internal/storepath"
+	"github.com/Takishima/nix-ready/internal/trust/trusttest"
 )
 
 const (
@@ -24,13 +27,16 @@ const (
 )
 
 // standIn answers as nix-instantiate, nix and the environment would on a machine with
-// these settings.
+// these settings. The machine trusts the key that a fileCache signs with, unless it names keys.
 type standIn struct {
-	storeDir     string
-	substituters []string
-	netrcFile    string
-	fails        bool
-	environment  map[string]string
+	storeDir       string
+	substituters   []string
+	netrcFile      string
+	trustedKeys    []string
+	secretKeyFiles []string
+	signaturesOff  bool
+	fails          bool
+	environment    map[string]string
 }
 
 func (s standIn) getenv(name string) string {
@@ -47,12 +53,16 @@ func (s standIn) run(_ context.Context, program string, _ ...string) ([]byte, er
 	type setting struct {
 		Value any `json:"value"`
 	}
+	trustedKeys := s.trustedKeys
+	if trustedKeys == nil {
+		trustedKeys = []string{trusttest.PublicKey}
+	}
 	return json.Marshal(map[string]setting{
 		"substituters":        {s.substituters},
 		"netrc-file":          {s.netrcFile},
-		"require-sigs":        {true},
-		"trusted-public-keys": {[]string{}},
-		"secret-key-files":    {[]string{}},
+		"require-sigs":        {!s.signaturesOff},
+		"trusted-public-keys": {trustedKeys},
+		"secret-key-files":    {append([]string{}, s.secretKeyFiles...)},
 	})
 }
 
@@ -80,13 +90,23 @@ func (c fileCache) write(file, content string) {
 	}
 }
 
+// hold writes a narinfo with a signature by the key of trusttest.
 func (c fileCache) hold(baseName string, references ...string) {
 	c.t.Helper()
-	c.write(baseName[:32]+".narinfo", "StorePath: "+c.in(baseName)+"\n"+
-		"URL: nar/"+baseName[:32]+".nar\n"+
-		"NarHash: sha256:0hk5p0nnk6ma30l7d8c91gj2az9db0nw5yxzj4g7y8bi4ar916b6\n"+
-		"NarSize: 1\n"+
-		"References: "+strings.Join(references, " ")+"\n")
+	c.write(baseName[:32]+".narinfo", trusttest.Sign(c.t, storepath.Dir(c.storeDir), c.unsigned(baseName, references...)))
+}
+
+func (c fileCache) holdUnsigned(baseName string, references ...string) {
+	c.t.Helper()
+	c.write(baseName[:32]+".narinfo", c.unsigned(baseName, references...))
+}
+
+func (c fileCache) unsigned(baseName string, references ...string) string {
+	return "StorePath: " + c.in(baseName) + "\n" +
+		"URL: nar/" + baseName[:32] + ".nar\n" +
+		"NarHash: sha256:0hk5p0nnk6ma30l7d8c91gj2az9db0nw5yxzj4g7y8bi4ar916b6\n" +
+		"NarSize: 1\n" +
+		"References: " + strings.Join(references, " ") + "\n"
 }
 
 func (c fileCache) in(baseName string) string {
@@ -120,7 +140,7 @@ func TestCheckSaysReady(t *testing.T) {
 	wantOutcome(t, code, stdout, stderr, 0, "ready\n", "")
 
 	code, stdout, stderr = invoke(t, machine(cache), "", "check", "--json", cache.in(app))
-	wantOutcome(t, code, stdout, stderr, 0, `{"type":"result","status":"ready","missing":[],"allowedMissing":[],"unknown":[]}`+"\n", "")
+	wantOutcome(t, code, stdout, stderr, 0, `{"type":"result","status":"ready","missing":[],"untrusted":[],"allowedMissing":[],"unknown":[]}`+"\n", "")
 }
 
 func TestCheckSaysNotReadyAndNamesWhatIsMissing(t *testing.T) {
@@ -133,7 +153,7 @@ func TestCheckSaysNotReadyAndNamesWhatIsMissing(t *testing.T) {
 
 	code, stdout, stderr = invoke(t, machine(cache), "", "check", cache.in(app), "--json")
 	wantOutcome(t, code, stdout, stderr, 1, fmt.Sprintf(
-		`{"type":"result","status":"notReady","missing":[%q,%q],"allowedMissing":[],"unknown":[]}`+"\n", cache.in(lib), cache.in(doc)), "")
+		`{"type":"result","status":"notReady","missing":[%q,%q],"untrusted":[],"allowedMissing":[],"unknown":[]}`+"\n", cache.in(lib), cache.in(doc)), "")
 }
 
 func TestCheckListsAPathThatMayBeMissingApart(t *testing.T) {
@@ -151,7 +171,98 @@ func TestCheckListsAPathThatMayBeMissingApart(t *testing.T) {
 
 	code, stdout, stderr = invoke(t, machine(cache), "", append(allowBoth, "--json")...)
 	wantOutcome(t, code, stdout, stderr, 0, fmt.Sprintf(
-		`{"type":"result","status":"ready","missing":[],"allowedMissing":[%q,%q],"unknown":[]}`+"\n", cache.in(lib), cache.in(doc)), "")
+		`{"type":"result","status":"ready","missing":[],"untrusted":[],"allowedMissing":[%q,%q],"unknown":[]}`+"\n", cache.in(lib), cache.in(doc)), "")
+}
+
+func TestCheckSaysNotReadyAndNamesWhatNoTrustedKeySigned(t *testing.T) {
+	cache := newCache(t, "/nix/store")
+	cache.hold(app, lib, doc)
+	cache.holdUnsigned(lib)
+
+	code, stdout, stderr := invoke(t, machine(cache), "", "check", cache.in(app))
+	wantOutcome(t, code, stdout, stderr, 1, "untrusted "+cache.in(lib)+"\nmissing "+cache.in(doc)+
+		"\nnot ready: 1 path is in no cache, 1 path has no trusted signature\n", "")
+
+	code, stdout, stderr = invoke(t, machine(cache), "", "check", "--json", cache.in(app))
+	wantOutcome(t, code, stdout, stderr, 1, fmt.Sprintf(
+		`{"type":"result","status":"notReady","missing":[%q],"untrusted":[%q],"allowedMissing":[],"unknown":[]}`+"\n", cache.in(doc), cache.in(lib)), "")
+
+	cache.holdUnsigned(doc)
+	code, stdout, stderr = invoke(t, machine(cache), "", "check", cache.in(app))
+	wantOutcome(t, code, stdout, stderr, 1,
+		"untrusted "+cache.in(lib)+"\nuntrusted "+cache.in(doc)+"\nnot ready: 2 paths have no trusted signature\n", "")
+
+	code, stdout, stderr = invoke(t, machine(cache), "", "check", cache.in(app), "--allow-missing", cache.in(lib), "--allow-missing", cache.in(doc))
+	wantOutcome(t, code, stdout, stderr, 0, "missing on purpose "+cache.in(lib)+"\nmissing on purpose "+cache.in(doc)+"\nready\n", "")
+}
+
+func TestCheckTakesAPathWithoutASignatureWhereNixWould(t *testing.T) {
+	cache := newCache(t, "/nix/store")
+	cache.holdUnsigned(app)
+	damagedKey := standIn{storeDir: "/nix/store", trustedKeys: []string{"damaged"}}
+	tests := []struct {
+		name string
+		nix  standIn
+		args []string
+	}{
+		{"with --no-check-sigs", machine(cache), []string{"--no-check-sigs"}},
+		{"with --no-check-sigs, which reads no key", damagedKey, []string{"--no-check-sigs", "--cache", cache.address()}},
+		{"with require-sigs off", standIn{storeDir: "/nix/store", signaturesOff: true}, []string{"--cache", cache.address()}},
+		{"with require-sigs off, which reads no key", standIn{storeDir: "/nix/store", signaturesOff: true, trustedKeys: []string{"damaged"}}, []string{"--cache", cache.address()}},
+		{"from a cache that --cache marks as trusted", machine(cache), []string{"--cache", cache.address() + "?trusted=true"}},
+		{"from a substituter marked as trusted", standIn{storeDir: "/nix/store", substituters: []string{cache.address() + "?trusted=1"}}, nil},
+		{
+			"from a substituter marked as trusted, which reads no key",
+			standIn{storeDir: "/nix/store", substituters: []string{cache.address() + "?trusted=1"}, trustedKeys: []string{"damaged"}}, nil,
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			code, stdout, stderr := invoke(t, test.nix, "", append([]string{"check", cache.in(app)}, test.args...)...)
+			wantOutcome(t, code, stdout, stderr, 0, "ready\n", "")
+		})
+	}
+}
+
+func TestCheckTakesTheKeysOfTheFlagInPlaceOfThoseOfNix(t *testing.T) {
+	const otherKey = "other-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY="
+	cache := newCache(t, "/nix/store")
+	cache.hold(app)
+	untrusted := "untrusted " + cache.in(app) + "\nnot ready: 1 path has no trusted signature\n"
+	trustsNoKey := standIn{storeDir: "/nix/store", substituters: []string{cache.address()}, trustedKeys: []string{}}
+	tests := []struct {
+		name       string
+		nix        standIn
+		args       []string
+		wantCode   int
+		wantStdout string
+	}{
+		{"Nix trusts no key", trustsNoKey, nil, 1, untrusted},
+		{"the flag names the key", trustsNoKey, []string{"--trusted-public-key", trusttest.PublicKey}, 0, "ready\n"},
+		{"the flag names two keys", trustsNoKey, []string{"--trusted-public-key", otherKey, "--trusted-public-key=" + trusttest.PublicKey}, 0, "ready\n"},
+		{"one value of the flag names two keys, as a line of nix.conf does", trustsNoKey, []string{"--trusted-public-key", otherKey + "  " + trusttest.PublicKey + "\n"}, 0, "ready\n"},
+		{"the flag names another key than Nix trusts", machine(cache), []string{"--trusted-public-key", otherKey}, 1, untrusted},
+		{
+			"the flag names another key, with require-sigs off",
+			standIn{storeDir: "/nix/store", substituters: []string{cache.address()}, signaturesOff: true},
+			[]string{"--trusted-public-key", otherKey}, 1, untrusted,
+		},
+		{
+			"the flag names another key, and --cache marks the cache as trusted", trustsNoKey,
+			[]string{"--trusted-public-key", otherKey, "--cache", cache.address() + "?trusted=true"}, 0, "ready\n",
+		},
+		{
+			"the flag names the key, and Nix has a key and a secret key file that are damaged",
+			standIn{storeDir: "/nix/store", substituters: []string{cache.address()}, trustedKeys: []string{"damaged"}, secretKeyFiles: []string{cache.folder + "/nix-cache-info"}},
+			[]string{"--trusted-public-key", trusttest.PublicKey}, 0, "ready\n",
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			code, stdout, stderr := invoke(t, test.nix, "", append([]string{"check", cache.in(app)}, test.args...)...)
+			wantOutcome(t, code, stdout, stderr, test.wantCode, test.wantStdout, "")
+		})
+	}
 }
 
 func TestCheckExitsWithTwoWhenACacheGivesNoAnswer(t *testing.T) {
@@ -167,7 +278,7 @@ func TestCheckExitsWithTwoWhenACacheGivesNoAnswer(t *testing.T) {
 
 	code, stdout, stderr = invoke(t, machine(cache), "", append(args, "--json")...)
 	wantOutcome(t, code, stdout, stderr, 2, fmt.Sprintf(
-		`{"type":"result","status":"unknown","missing":[],"allowedMissing":[],"unknown":[{"path":%q,"error":%q}]}`+"\n", cache.in(lib), failure),
+		`{"type":"result","status":"unknown","missing":[],"untrusted":[],"allowedMissing":[],"unknown":[{"path":%q,"error":%q}]}`+"\n", cache.in(lib), failure),
 		"nix-ready: 1 path could not be looked up\n")
 }
 
@@ -399,6 +510,36 @@ func TestCheckFails(t *testing.T) {
 			"Nix does not answer", standIn{fails: true}, []string{inStore},
 			"nix-ready: nix-instantiate: exit status 1: error: cannot read the settings\n",
 		},
+		{
+			"both flags about signatures", machine(cache), []string{inStore, "--no-check-sigs", "--trusted-public-key", trusttest.PublicKey},
+			"nix-ready: --no-check-sigs and --trusted-public-key cannot be used together\n",
+		},
+		{
+			"a damaged key in the flag", machine(cache), []string{inStore, "--trusted-public-key", "damaged"},
+			"nix-ready: public key 1 is not of the form <name>:<key in Base64>\n",
+		},
+		{
+			"a damaged key in the flag, where no path needs a signature",
+			machine(cache), []string{inStore, "--cache", cache.address() + "?trusted=1", "--trusted-public-key", "damaged"},
+			"nix-ready: public key 1 is not of the form <name>:<key in Base64>\n",
+		},
+		{
+			"a damaged second key in one value of the flag", machine(cache), []string{inStore, "--trusted-public-key", trusttest.PublicKey + " damaged"},
+			"nix-ready: public key 2 is not of the form <name>:<key in Base64>\n",
+		},
+		{
+			"no key in the flag", machine(cache), []string{inStore, "--trusted-public-key", " "},
+			"nix-ready: public key 1 is not of the form <name>:<key in Base64>\n",
+		},
+		{
+			"a damaged key that Nix trusts", standIn{storeDir: "/nix/store", substituters: []string{cache.address()}, trustedKeys: []string{"damaged"}},
+			[]string{inStore}, "nix-ready: public key 1 is not of the form <name>:<key in Base64>\n",
+		},
+		{
+			"a damaged secret key file of Nix",
+			standIn{storeDir: "/nix/store", substituters: []string{cache.address()}, secretKeyFiles: []string{noResults}},
+			[]string{inStore}, "nix-ready: the secret key file " + noResults + " does not hold <name>:<64 bytes in Base64>\n",
+		},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -413,9 +554,15 @@ func TestCheckExplainsItsFlags(t *testing.T) {
 	if code != 0 || stdout != "" {
 		t.Errorf("exit code = %d, stdout = %q, want 0 and the help on standard error", code, stdout)
 	}
-	for _, flag := range []string{"--cache url", "--stdin", "--from-result file", "--allow-missing path", "--outputs-only", "--json"} {
-		if !strings.Contains(stderr, flag) {
-			t.Errorf("the help does not name %s:\n%s", flag, stderr)
+	for _, text := range []string{
+		"--cache url", "--stdin", "--from-result file", "--allow-missing path", "--outputs-only", "--json",
+		"--trusted-public-key key", "--no-check-sigs", "Nix takes a path from a cache when a trusted key has signed it",
+		"Nix's daemon may trust other keys", "Name its keys with --trusted-public-key then",
+		"1  not ready: a path is in no cache, or in none with a trusted signature",
+		"do not fail when no cache holds this", "or none with a trusted", "still need no signature",
+	} {
+		if !strings.Contains(stderr, text) {
+			t.Errorf("the help does not say %q:\n%s", text, stderr)
 		}
 	}
 
@@ -427,6 +574,14 @@ func TestCheckExplainsItsFlags(t *testing.T) {
 	if code != 2 || !strings.HasPrefix(stderr, "nix-ready: unknown flag: --no-such-flag\nUsage: nix-ready check") {
 		t.Errorf("exit code = %d, stderr = %q, want 2 and the usage of check", code, stderr)
 	}
+}
+
+// A build may write the paths for hours. A key of the flag is wrong before that.
+func TestCheckRefusesADamagedKeyOfTheFlagBeforeItReadsStandardInput(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	program := cli{iotest.ErrReader(errors.New("read too early")), &stdout, &stderr, standIn{fails: true}.run, standIn{}.getenv, noSignal}
+	code := program.run(context.Background(), []string{"check", "--stdin", "--trusted-public-key", "damaged"})
+	wantOutcome(t, code, stdout.String(), stderr.String(), 2, "", "nix-ready: public key 1 is not of the form <name>:<key in Base64>\n")
 }
 
 func TestCheckFailsWhenStandardInputCannotBeRead(t *testing.T) {

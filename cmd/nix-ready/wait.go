@@ -41,7 +41,8 @@ Flags:
 %s` + environmentUsage + `
 Exit codes:
   0  ready
-  1  at the last look before the time limit, a path is still in no cache
+  1  at the last look before the time limit, a path is still in no cache, or
+     in none with a trusted signature
   2  an error, also when a cache gave no answer about a path at the last look,
      when the time limit passed during the first look or during a look that
      had found a path, and after SIGINT or SIGTERM
@@ -53,6 +54,7 @@ Exit codes:
 type progressLine struct {
 	Type            string       `json:"type"`
 	MissingCount    int          `json:"missingCount"`
+	UntrustedCount  int          `json:"untrustedCount"`
 	UnknownCount    int          `json:"unknownCount"`
 	FirstUnknown    *unknownPath `json:"firstUnknown,omitempty"`
 	NextLookSeconds int          `json:"nextLookSeconds"`
@@ -130,10 +132,7 @@ func wholeSeconds(pause time.Duration) int {
 }
 
 func printProgressText(stdout io.Writer, progress check.Progress) error {
-	var waiting []string
-	if missing := len(progress.Missing); missing > 0 {
-		waiting = append(waiting, count(missing, "path is", "paths are")+" in no cache")
-	}
+	waiting := notReady(progress.Report)
 	if unknown := len(progress.Unknown); unknown > 0 {
 		waiting = append(waiting, count(unknown, "path could", "paths could")+" not be looked up")
 	}
@@ -149,6 +148,7 @@ func printProgressJSON(stdout io.Writer, progress check.Progress) error {
 	line := progressLine{
 		Type:            "progress",
 		MissingCount:    len(progress.Missing),
+		UntrustedCount:  len(progress.Untrusted),
 		UnknownCount:    len(progress.Unknown),
 		NextLookSeconds: wholeSeconds(progress.NextLook),
 	}

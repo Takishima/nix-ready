@@ -1,10 +1,11 @@
-// Package check says whether store paths are ready: whether a list of caches holds each of
-// them and all that it references.
+// Package check says whether store paths are ready: whether Nix would take each of them, and
+// all that it references, from a cache in a list.
 package check
 
 import (
 	"context"
 	"errors"
+	"slices"
 
 	"github.com/Takishima/nix-ready/internal/cache"
 	"github.com/Takishima/nix-ready/internal/closure"
@@ -26,12 +27,18 @@ type Request struct {
 	MayBeMissing []string
 	// With OutputsOnly the paths count without what they reference.
 	OutputsOnly bool
+	// With AcceptUnsigned no path needs a signature, and no key is read.
+	AcceptUnsigned bool
+	// A path needs a signature by one of the keys. Without Keys no signature counts.
+	Keys *trust.Keys
 }
 
-// Report lists full paths, sorted. It is ready when Missing and Unknown are empty.
+// Report lists full paths, sorted. It is ready when Missing, Untrusted and Unknown are empty.
 type Report struct {
 	Missing []string
-	// What these reference is not checked: only a narinfo names the references of a path.
+	// A cache holds these, but Nix would not take them: they need a signature by a trusted key.
+	Untrusted []string
+	// These are missing or untrusted. What they reference is not checked.
 	MissingOnPurpose []string
 	Unknown          []Failure
 }
@@ -53,6 +60,7 @@ func Run(ctx context.Context, request Request) (Report, error) {
 type looker struct {
 	dir       storepath.Dir
 	walker    *closure.Walker
+	keys      *trust.Keys
 	onPurpose map[string]bool
 }
 
@@ -73,33 +81,44 @@ func newLooker(request Request) (*looker, error) {
 		return nil, errors.New("no cache to ask")
 	}
 
-	client := cache.NewClient(dir, request.NetrcFile, request.Proxies, trust.Policy{AcceptUnsigned: true})
+	policy := trust.Policy{AcceptUnsigned: request.AcceptUnsigned, Keys: request.Keys}
+	client := cache.NewClient(dir, request.NetrcFile, request.Proxies, policy)
 	onPurpose := make(map[string]bool, len(mayBeMissing))
 	for _, path := range mayBeMissing {
 		onPurpose[path.BaseName()] = true
 	}
-	return &looker{dir, closure.NewWalker(client, request.Caches, paths, request.OutputsOnly), onPurpose}, nil
+	return &looker{dir, closure.NewWalker(client, request.Caches, paths, request.OutputsOnly), request.Keys, onPurpose}, nil
 }
 
 func (l *looker) look(ctx context.Context) (Report, error) {
 	heldBefore := l.walker.Held()
 	walked, err := l.walker.Walk(ctx)
+	if keysErr := l.keys.Err(); keysErr != nil {
+		return Report{}, damagedKeys{keysErr}
+	}
 	switch {
 	case err != nil && l.walker.Held() > heldBefore:
 		return Report{}, cutOffAfterFinding{err}
 	case err != nil:
 		return Report{}, err
 	}
-	var report Report
-	for _, path := range walked.MissingSoFar {
-		if l.onPurpose[path.BaseName()] {
-			report.MissingOnPurpose = append(report.MissingOnPurpose, l.dir.Join(path))
-		} else {
-			report.Missing = append(report.Missing, l.dir.Join(path))
-		}
-	}
+	missing, missingOnPurpose := l.split(walked.MissingSoFar)
+	untrusted, untrustedOnPurpose := l.split(walked.Untrusted)
+	report := Report{Missing: missing, Untrusted: untrusted, MissingOnPurpose: append(missingOnPurpose, untrustedOnPurpose...)}
+	slices.Sort(report.MissingOnPurpose)
 	for _, failure := range walked.Unknown {
 		report.Unknown = append(report.Unknown, Failure{l.dir.Join(failure.Path), failure.Err})
 	}
 	return report, nil
+}
+
+func (l *looker) split(paths []storepath.Path) (rest, onPurpose []string) {
+	for _, path := range paths {
+		if l.onPurpose[path.BaseName()] {
+			onPurpose = append(onPurpose, l.dir.Join(path))
+		} else {
+			rest = append(rest, l.dir.Join(path))
+		}
+	}
+	return rest, onPurpose
 }
