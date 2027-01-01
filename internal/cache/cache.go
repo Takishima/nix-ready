@@ -115,13 +115,15 @@ func (c *Client) Open(ctx context.Context, address string) (*Cache, error) {
 		return nil, lastingf("the address of a cache is not a URL of the form scheme://host/path")
 	}
 	hasLogin := location.User != nil
-	settings := location.Query()
+	settings, err := addressSettings(location.RawQuery)
 	// Nix reads the query as settings of its own and sends none of it.
 	location.User, location.RawQuery, location.ForceQuery = nil, "", false
 	cache := &Cache{client: c, address: location.String()}
 	switch {
 	case hasLogin:
 		return nil, lastingf("%s: a login in the address of a cache is not read: it belongs in the netrc file %s", cache.address, c.netrcFile)
+	case err != nil:
+		return nil, lastingf("%s: %w", cache.address, err)
 	case (location.Scheme == "http" || location.Scheme == "https") && location.Hostname() != "":
 		cache.fetch = c.skippedAfterAFailure(cache.address, c.overHTTP(location))
 	case location.Scheme == "file" && location.Host == "" && filepath.IsAbs(location.Path):
@@ -143,14 +145,35 @@ func (c *Client) Open(ctx context.Context, address string) (*Cache, error) {
 	if cache.priority, err = readCacheInfo(string(cacheInfo), c.storeDir); err != nil {
 		return nil, lastingf("%s: %w", cache.address, err)
 	}
-	if inAddress := settings["priority"]; len(inAddress) > 0 {
-		priority, err := strconv.ParseInt(inAddress[0], 10, 32)
+	if inAddress, set := settings["priority"]; set {
+		priority, err := strconv.ParseInt(inAddress, 10, 32)
 		if err != nil {
-			return nil, lastingf("%s: the priority %q in the address is not a number of 32 bits", cache.address, inAddress[0])
+			return nil, lastingf("%s: the priority %q in the address is not a number of 32 bits", cache.address, inAddress)
 		}
 		cache.priority = int(priority)
 	}
 	return cache, nil
+}
+
+// addressSettings reads a query as decodeQuery does in Nix's url.cc: "&" alone separates the
+// settings, one without "=" is skipped, and the first of a name counts.
+func addressSettings(query string) (map[string]string, error) {
+	settings := map[string]string{}
+	for _, part := range strings.Split(query, "&") {
+		name, value, isSetting := strings.Cut(part, "=")
+		if !isSetting {
+			continue
+		}
+		name, nameErr := url.PathUnescape(name)
+		value, valueErr := url.PathUnescape(value)
+		if nameErr != nil || valueErr != nil {
+			return nil, errors.New("a % in the settings of the address is not followed by two hexadecimal digits")
+		}
+		if _, set := settings[name]; !set {
+			settings[name] = value
+		}
+	}
+	return settings, nil
 }
 
 // Priority ranks the cache among substituters as Nix does: the one with the lower number is asked first.

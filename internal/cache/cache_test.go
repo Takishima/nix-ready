@@ -367,6 +367,17 @@ func TestOpenReadsThePriority(t *testing.T) {
 		{name: "another case in the address", cacheInfo: "Priority: 40\n", query: "?Priority=5", priority: 40},
 		{name: "text after the number in the address", cacheInfo: storeDirLine, query: "?priority=5x", failure: `the priority "5x" in the address`},
 		{name: "empty in the address", cacheInfo: storeDirLine, query: "?priority=", failure: `the priority "" in the address`},
+		{name: "without = in the address", cacheInfo: "Priority: 40\n", query: "?priority", priority: 40},
+		{name: "without = and then with a number", cacheInfo: storeDirLine, query: "?priority&priority=5", priority: 5},
+		{name: "after an empty setting", cacheInfo: storeDirLine, query: "?&priority=5&", priority: 5},
+		{name: "a plus sign in the address", cacheInfo: storeDirLine, query: "?priority=+5", priority: 5},
+		{name: "an escaped name", cacheInfo: storeDirLine, query: "?%70riority=5", priority: 5},
+		{name: "an escaped blank in the address", cacheInfo: storeDirLine, query: "?priority=%205", failure: `the priority " 5" in the address`},
+		{name: "a semicolon in the address", cacheInfo: storeDirLine, query: "?priority=5;x=1", failure: `the priority "5;x=1" in the address`},
+		{name: "an escaped & in the address", cacheInfo: storeDirLine, query: "?priority=5%26x=1", failure: `the priority "5&x=1" in the address`},
+		{name: "a semicolon before the setting", cacheInfo: "Priority: 40\n", query: "?x=1;priority=5", priority: 40},
+		{name: "a damaged escape in the address", cacheInfo: storeDirLine, query: "?priority=5%zz", failure: "a % in the settings of the address is not followed by two hexadecimal digits"},
+		{name: "a damaged escape in another setting", cacheInfo: storeDirLine, query: "?x=%z&priority=5", failure: "a % in the settings of the address is not followed by two hexadecimal digits"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
