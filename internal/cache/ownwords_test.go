@@ -93,18 +93,20 @@ func TestAnErrorHoldsNothingThatACacheSent(t *testing.T) {
 }
 
 func TestAnErrorHoldsNothingThatAProxySent(t *testing.T) {
+	const fiveTimes = ", at attempt 5 of 5"
 	for name, test := range map[string]struct {
 		cache, variable, answer string
 		want                    error
+		tried                   string
 	}{
-		"no HTTP, for a cache over HTTP":  {"http://cache.example.org", "http://%s", "SSH-2.0-s3cret\x1b[31m\r\n", errUnreadable},
-		"no HTTP, for a cache over HTTPS": {"https://cache.example.org", "http://%s", "HTTP/1.1 s3cret\u009b\r\n\r\n", errUnreadable},
-		"no SOCKS":                        {"http://cache.example.org", "socks5h://%s", "SSH-2.0-s3cret\r\n", proxy.SOCKSError("did not answer as a SOCKS5 proxy")},
-		"SOCKS that refuses the login":    {"http://cache.example.org", "socks5h://user:s3cret@%s", "\x05\x02\x01\x01", proxy.SOCKSError("refused the login")},
-		"SOCKS that refuses to connect":   {"http://cache.example.org", "socks5h://%s", "\x05\x00\x05\x02\x00\x03\x06s3cret\x00\x00", proxy.SOCKSError("refused the connection with code 2")},
-		"SOCKS that hangs up":             {"http://cache.example.org", "socks5h://%s", "\x05", errCutShort},
-		"no TLS, for a proxy over HTTPS":  {"http://cache.example.org", "https://%s", "s3cret\r\n", errNoConnection},
-		"a tunnel that is refused":        {"https://cache.example.org", "http://%s", "HTTP/1.1 502 s3cret\r\n\r\n", tunnelRefused(502)},
+		"no HTTP, for a cache over HTTP":  {"http://cache.example.org", "http://%s", "SSH-2.0-s3cret\x1b[31m\r\n", errUnreadable, fiveTimes},
+		"no HTTP, for a cache over HTTPS": {"https://cache.example.org", "http://%s", "HTTP/1.1 s3cret\u009b\r\n\r\n", errUnreadable, fiveTimes},
+		"no SOCKS":                        {"http://cache.example.org", "socks5h://%s", "SSH-2.0-s3cret\r\n", proxy.SOCKSError("did not answer as a SOCKS5 proxy"), fiveTimes},
+		"SOCKS that refuses the login":    {"http://cache.example.org", "socks5h://user:s3cret@%s", "\x05\x02\x01\x01", proxy.SOCKSError("refused the login"), ""},
+		"SOCKS that refuses to connect":   {"http://cache.example.org", "socks5h://%s", "\x05\x00\x05\x02\x00\x03\x06s3cret\x00\x00", proxy.SOCKSError("refused the connection with code 2"), fiveTimes},
+		"SOCKS that hangs up":             {"http://cache.example.org", "socks5h://%s", "\x05", errCutShort, fiveTimes},
+		"no TLS, for a proxy over HTTPS":  {"http://cache.example.org", "https://%s", "s3cret\r\n", errNoConnection, fiveTimes},
+		"a tunnel that is refused":        {"https://cache.example.org", "http://%s", "HTTP/1.1 502 s3cret\r\n\r\n", tunnelRefused(502), fiveTimes},
 	} {
 		t.Run(name, func(t *testing.T) {
 			address := sending(t, test.answer)
@@ -112,7 +114,7 @@ func TestAnErrorHoldsNothingThatAProxySent(t *testing.T) {
 
 			_, err := client.Open(t.Context(), test.cache)
 
-			want := fmt.Sprintf("Get %q: through the proxy %q: %v, at attempt 5 of 5", test.cache+"/"+cacheInfoFile, address, test.want)
+			want := fmt.Sprintf("Get %q: through the proxy %q: %v%s", test.cache+"/"+cacheInfoFile, address, test.want, test.tried)
 			if err == nil || err.Error() != want {
 				t.Errorf("Open gave the error %.300v, want %s", err, want)
 			}

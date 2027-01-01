@@ -38,6 +38,18 @@ var (
 	errNotSOCKS4 = SOCKSError("did not answer as a SOCKS4 proxy")
 	errNotSOCKS5 = SOCKSError("did not answer as a SOCKS5 proxy")
 
+	// A proxy is sent the same login, name and address however often it is asked.
+	errLoginRefused  = SOCKSError("refused the login")
+	errNoLoginTaken  = SOCKSError("accepts none of the logins that it was offered")
+	errUserTooLong   = SOCKSError("cannot be sent a user name of more than 255 bytes")
+	errLoginTooLong  = SOCKSError("cannot be sent a user name or a password of more than 255 bytes")
+	errNameTooLong4a = SOCKSError("cannot be sent a host name of more than 254 bytes")
+	errNameTooLong5  = SOCKSError("cannot be sent a host name of more than 255 bytes")
+	errIPv4Alone     = SOCKSError("speaks SOCKS4, which reaches IPv4 addresses alone")
+	willNotPass      = []SOCKSError{
+		errLoginRefused, errNoLoginTaken, errUserTooLong, errLoginTooLong, errNameTooLong4a, errNameTooLong5, errIPv4Alone,
+	}
+
 	longAgo = time.Unix(1, 0)
 
 	// lookUp and opensIPv6Sockets are replaced in tests.
@@ -55,6 +67,9 @@ var (
 type SOCKSError string
 
 func (e SOCKSError) Error() string { return "the SOCKS proxy " + string(e) }
+
+// WillNotPass says that asking the proxy again does not change the error.
+func (e SOCKSError) WillNotPass() bool { return slices.Contains(willNotPass, e) }
 
 func refusedWith(code byte) SOCKSError {
 	return SOCKSError(fmt.Sprintf("refused the connection with code %d", code))
@@ -153,12 +168,12 @@ func socks4(conn net.Conn, user string, to destination, port uint16) error {
 	address := []byte{0, 0, 0, 1}
 	switch {
 	case len(user) > maxFieldLength:
-		return SOCKSError("cannot be sent a user name of more than 255 bytes")
+		return errUserTooLong
 	// curl counts the zero byte that ends the name.
 	case len(to.name) >= maxFieldLength:
-		return SOCKSError("cannot be sent a host name of more than 254 bytes")
+		return errNameTooLong4a
 	case to.name == "" && !to.address.Is4():
-		return SOCKSError("speaks SOCKS4, which reaches IPv4 addresses alone")
+		return errIPv4Alone
 	case to.name == "":
 		address = to.address.AsSlice()
 	}
@@ -181,7 +196,7 @@ func socks4(conn net.Conn, user string, to destination, port uint16) error {
 
 func socks5(conn net.Conn, login *url.Userinfo, to destination, port uint16) error {
 	if len(to.name) > maxFieldLength {
-		return SOCKSError("cannot be sent a host name of more than 255 bytes")
+		return errNameTooLong5
 	}
 	offer := []byte{5, 1, noLogin}
 	if login != nil {
@@ -198,7 +213,7 @@ func socks5(conn net.Conn, login *url.Userinfo, to destination, port uint16) err
 			return err
 		}
 	case chosen[1] != noLogin:
-		return SOCKSError("accepts none of the logins that it was offered")
+		return errNoLoginTaken
 	}
 
 	request := []byte{5, connect, 0}
@@ -242,7 +257,7 @@ func logIn(conn net.Conn, login *url.Userinfo) error {
 	user := login.Username()
 	password, _ := login.Password()
 	if len(user) > maxFieldLength || len(password) > maxFieldLength {
-		return SOCKSError("cannot be sent a user name or a password of more than 255 bytes")
+		return errLoginTooLong
 	}
 	request := append([]byte{1, byte(len(user))}, user...)
 	request = append(append(request, byte(len(password))), password...)
@@ -251,7 +266,7 @@ func logIn(conn net.Conn, login *url.Userinfo) error {
 	case err != nil:
 		return err
 	case answer[1] != 0:
-		return SOCKSError("refused the login")
+		return errLoginRefused
 	}
 	return nil
 }

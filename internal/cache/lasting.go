@@ -31,6 +31,7 @@ func WillNotPass(err error) bool {
 		skipped  notAsked
 		status   httpStatus
 		refused  tunnelRefused
+		socks    proxy.SOCKSError
 		unusable *proxy.VariableError
 		marked   lasting
 	)
@@ -41,6 +42,8 @@ func WillNotPass(err error) bool {
 		return !mayPassLater(int(status))
 	case errors.As(err, &refused):
 		return !mayPassLater(int(refused))
+	case errors.As(err, &socks):
+		return socks.WillNotPass()
 	}
 	return errors.As(err, &unusable) || errors.As(err, &marked)
 }

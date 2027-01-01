@@ -46,6 +46,10 @@ func TestWhichErrorsWillNotPass(t *testing.T) {
 		}
 	}
 
+	throughSOCKS := func(scheme, login, answer string) proxy.Variables {
+		return proxy.Variables{All: proxy.Variable{Name: "all_proxy", Value: scheme + "://" + login + sending(t, answer)}}
+	}
+
 	type test struct {
 		name        string
 		failure     func(*testing.T, *Client) error
@@ -98,6 +102,10 @@ func TestWhichErrorsWillNotPass(t *testing.T) {
 		{name: "a tunnel that the proxy cannot open", wantRetries: 4, failure: openOf(plain("https://cache.example.org")), proxies: proxy.Variables{
 			HTTPS: proxy.Variable{Name: "https_proxy", Value: startProxy(t, &fakeProxy{refuseTunnelsWith: http.StatusBadGateway})},
 		}},
+		{name: "no SOCKS in the answer of the proxy", wantRetries: 4, failure: openOf(plain("http://cache.example.org")),
+			proxies: throughSOCKS("socks5h", "", "SSH-2.0\r\n")},
+		{name: "a SOCKS proxy that refuses the connection", wantRetries: 4, failure: openOf(plain("http://cache.example.org")),
+			proxies: throughSOCKS("socks5h", "", "\x05\x00\x05\x05\x00\x01\x00\x00\x00\x00\x00\x00")},
 		{name: "errors for one path that may all pass", failure: func(*testing.T, *Client) error {
 			return errors.Join(errors.Join(httpStatus(http.StatusBadGateway)), errors.New("lost"), httpStatus(http.StatusServiceUnavailable))
 		}},
@@ -108,6 +116,16 @@ func TestWhichErrorsWillNotPass(t *testing.T) {
 		{name: "a proxy variable that cannot be used", want: true, failure: openOf(plain("http://cache.example.org")), proxies: proxy.Variables{
 			HTTP: proxy.Variable{Name: "http_proxy", Value: "http://127.0.0.1:65536"},
 		}},
+		{name: "a login that the SOCKS proxy refuses", want: true, failure: openOf(plain("http://cache.example.org")),
+			proxies: throughSOCKS("socks5h", "user:secret@", "\x05\x02\x01\x01")},
+		{name: "a SOCKS proxy that takes none of the logins", want: true, failure: openOf(plain("http://cache.example.org")),
+			proxies: throughSOCKS("socks5h", "user:secret@", "\x05\xff")},
+		{name: "a user name too long for the SOCKS proxy", want: true, failure: openOf(plain("http://cache.example.org")),
+			proxies: throughSOCKS("socks5h", strings.Repeat("u", 256)+":secret@", "\x05\x02")},
+		{name: "a host name too long for the SOCKS proxy", want: true, failure: openOf(plain("http://" + strings.Repeat("n", 256))),
+			proxies: throughSOCKS("socks5h", "", "")},
+		{name: "an IPv6 address that a SOCKS4 proxy is asked for", want: true, failure: openOf(plain("http://[2001:db8::7]")),
+			proxies: throughSOCKS("socks4", "", "")},
 		{name: "more redirects than are followed", want: true, failure: lookup(func(w http.ResponseWriter, r *http.Request) {
 			http.Redirect(w, r, r.URL.Path+"x", http.StatusFound)
 		})},
