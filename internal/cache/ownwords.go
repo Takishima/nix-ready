@@ -8,13 +8,14 @@ import (
 	"io"
 	"net"
 	"syscall"
+
+	"github.com/Takishima/nix-ready/internal/proxy"
 )
 
 var (
 	errTimedOut       = errors.New("the network did not answer in time")
 	errHostName       = errors.New("the host name could not be looked up")
 	errNoConnection   = errors.New("the connection could not be opened")
-	errSOCKS          = errors.New("the SOCKS proxy did not open the connection")
 	errCutShort       = errors.New("the connection closed before the answer was complete")
 	errUnreadable     = errors.New("the answer could not be read")
 	errUntrusted      = errors.New("the certificate is not signed by a trusted authority")
@@ -27,6 +28,7 @@ var (
 func inOwnWords(err error) error {
 	var (
 		refused     tunnelRefused
+		socks       proxy.SOCKSError
 		timeout     interface{ Timeout() bool }
 		step        *net.OpError
 		certificate *tls.CertificateVerificationError
@@ -41,12 +43,12 @@ func inOwnWords(err error) error {
 		return errTooLarge
 	case errors.As(err, &refused):
 		return refused
+	case errors.As(err, &socks):
+		return socks
 	case errors.Is(err, context.DeadlineExceeded):
 		return context.DeadlineExceeded
 	case errors.As(err, &timeout) && timeout.Timeout():
 		return errTimedOut
-	case step != nil && step.Op == "socks connect":
-		return errSOCKS
 	case errors.As(err, &certificate):
 		return aboutTheCertificate(certificate.Err)
 	case errors.As(err, &lookup):

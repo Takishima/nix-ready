@@ -36,6 +36,7 @@ type Client struct {
 	netrcFile   string
 	proxies     proxy.Variables
 	transport   *http.Transport
+	socks       *http.Transport
 	timeout     time.Duration
 	credentials []netrcEntry
 	slots       chan struct{}
@@ -62,7 +63,7 @@ const (
 // NewClient goes without credentials when it cannot read the netrc file, as curl does.
 func NewClient(storeDir storepath.Dir, netrcFile string, proxies proxy.Variables) *Client {
 	netrc, _ := os.ReadFile(netrcFile)
-	return &Client{
+	client := &Client{
 		storeDir:  storeDir,
 		netrcFile: netrcFile,
 		proxies:   proxies,
@@ -86,6 +87,16 @@ func NewClient(storeDir storepath.Dir, netrcFile string, proxies proxy.Variables
 		slots:       make(chan struct{}, MaxParallelRequests),
 		sleep:       sleep,
 	}
+	// To a transport a SOCKS proxy is no proxy: in one pool, its connections would pass for direct ones.
+	client.socks = &http.Transport{
+		DialContext: client.dialSOCKS,
+		// With a dial function of its own, a transport asks an HTTPS cache over HTTP/1.1.
+		ForceAttemptHTTP2:   true,
+		IdleConnTimeout:     idleTimeout,
+		MaxIdleConns:        maxIdleConnections,
+		MaxIdleConnsPerHost: MaxParallelRequests,
+	}
+	return client
 }
 
 // Open checks nix-cache-info as BinaryCacheStore::init does in Nix's binary-cache-store.cc.

@@ -1,4 +1,4 @@
-# nix-ready check, with the node's Nix, a cache that `nix copy` fills, a proxy
+# nix-ready check, with the node's Nix, a cache that `nix copy` fills, two proxies
 # and a result file that nix-fast-build writes.
 {
   lib,
@@ -13,19 +13,31 @@
   nodes.machine = {
     nix.settings.substituters = lib.mkForce [ cache ];
 
-    # The cache over HTTP. It answers a proxy alone, which adds Via to a request.
+    # The cache over HTTP. It answers a proxy alone: tinyproxy adds Via to a request,
+    # and microsocks asks from 127.0.0.2.
     services.nginx = {
       enable = true;
       virtualHosts.localhost = {
         root = lib.removePrefix "file://" cache;
-        extraConfig = ''if ($http_via = "") { return 403; }'';
+        extraConfig = ''
+          set $proxy $http_via;
+          if ($remote_addr = 127.0.0.2) { set $proxy socks; }
+          if ($proxy = "") { return 403; }
+        '';
       };
     };
     services.tinyproxy.enable = true;
+    services.microsocks = {
+      enable = true;
+      outgoingBindIp = "127.0.0.2";
+      authUsername = "";
+      authPasswordFile = builtins.toFile "password" "secret";
+    };
 
-    # The test starts the two: in software, a boot is close to the driver's limit.
+    # The test starts the three: in software, a boot is close to the driver's limit.
     systemd.services.nginx.wantedBy = lib.mkForce [ ];
     systemd.services.tinyproxy.wantedBy = lib.mkForce [ ];
+    systemd.services.microsocks.wantedBy = lib.mkForce [ ];
   };
 
   testScript = ''
@@ -65,6 +77,17 @@
         out = machine.succeed(f"{through_proxy} {check} --cache http://localhost {dependent}")
         assert out == "ready\n", out
         machine.succeed(f"{through_proxy} {nix} path-info --store http://localhost {dependent}")
+
+    with subtest("check asks a cache through a SOCKS proxy whose login has no user name, as Nix does"):
+        machine.succeed("systemctl start microsocks")
+        machine.wait_for_open_port(1080)
+        through_socks = "http_proxy=socks5h://:secret@127.0.0.1:1080"
+        out = machine.succeed(f"{through_socks} {check} --cache http://127.0.0.1 {dependent}")
+        assert out == "ready\n", out
+        machine.succeed(f"{through_socks} {nix} path-info --store http://127.0.0.1 {dependent}")
+        wrong_password = "http_proxy=socks5h://:wrong@127.0.0.1:1080"
+        status, out = machine.execute(f"{wrong_password} {check} --cache http://127.0.0.1 {dependent} 2>&1")
+        assert status == 2 and "the SOCKS proxy refused the login" in out, out
 
     narinfo = dependency.removeprefix("/nix/store/")[:32] + ".narinfo"
 
