@@ -582,15 +582,18 @@ func TestLookupPassesOnALaterAttempt(t *testing.T) {
 	if !found || err != nil {
 		t.Errorf("Lookup gave found %v and the error %v", found, err)
 	}
-	if want := []time.Duration{100 * time.Millisecond, 200 * time.Millisecond}; !reflect.DeepEqual(*delays, want) {
+	if want := []time.Duration{5 * time.Second, 10 * time.Second}; !reflect.DeepEqual(*delays, want) {
 		t.Errorf("Lookup waited %v between its attempts, want %v", *delays, want)
 	}
 }
 
 func TestLookupGivesUpAfterTheLastAttempt(t *testing.T) {
-	growing := []time.Duration{100 * time.Millisecond, 200 * time.Millisecond, 400 * time.Millisecond, 800 * time.Millisecond}
 	for _, status := range []int{408, 429, 500, 502, 503, 504} {
 		t.Run(fmt.Sprint(status), func(t *testing.T) {
+			growing := []time.Duration{100 * time.Millisecond, 200 * time.Millisecond, 400 * time.Millisecond, 800 * time.Millisecond}
+			if status == 429 || status == 503 {
+				growing = []time.Duration{5 * time.Second, 10 * time.Second, 20 * time.Second, 40 * time.Second}
+			}
 			var requests atomic.Int32
 			server := fakeCache(t, func(w http.ResponseWriter, _ *http.Request) {
 				requests.Add(1)
@@ -605,6 +608,137 @@ func TestLookupGivesUpAfterTheLastAttempt(t *testing.T) {
 			}
 			if requests.Load() != 5 || !reflect.DeepEqual(*delays, growing) {
 				t.Errorf("Lookup asked %d times and waited %v, want 5 times and %v", requests.Load(), *delays, growing)
+			}
+		})
+	}
+}
+
+// always answers every request for a narinfo with status and these lines of Retry-After.
+func always(requests *atomic.Int32, status int, retryAfter ...string) http.HandlerFunc {
+	return func(w http.ResponseWriter, _ *http.Request) {
+		requests.Add(1)
+		w.Header()["Retry-After"] = retryAfter
+		w.WriteHeader(status)
+	}
+}
+
+func TestLookupWaitsAtLeastWhatRetryAfterSays(t *testing.T) {
+	seconds := func(numbers ...int) []time.Duration {
+		var delays []time.Duration
+		for _, number := range numbers {
+			delays = append(delays, time.Duration(number)*time.Second)
+		}
+		return delays
+	}
+	unread := []time.Duration{100 * time.Millisecond, 200 * time.Millisecond, 400 * time.Millisecond, 800 * time.Millisecond}
+	tests := []struct {
+		name       string
+		status     int
+		retryAfter []string
+		want       []time.Duration
+	}{
+		{name: "more than the client's own wait", status: 503, retryAfter: []string{"12"}, want: seconds(12, 12, 20, 40)},
+		{name: "less than the client's own wait", status: 503, retryAfter: []string{"2"}, want: seconds(5, 10, 20, 40)},
+		{name: "on a status that no cache limits requests with", status: 500, retryAfter: []string{"3"}, want: seconds(3, 3, 3, 3)},
+		{name: "the longest wait", status: 429, retryAfter: []string{"60"}, want: seconds(60, 60, 60, 60)},
+		{name: "a plus sign", status: 500, retryAfter: []string{"+3"}, want: seconds(3, 3, 3, 3)},
+		{name: "a zero in front", status: 500, retryAfter: []string{"03"}, want: seconds(3, 3, 3, 3)},
+		{name: "the last of two lines", status: 500, retryAfter: []string{"9", "3"}, want: seconds(3, 3, 3, 3)},
+		{name: "the last line that can be read", status: 500, retryAfter: []string{"4", "soon"}, want: seconds(4, 4, 4, 4)},
+		{name: "zero", status: 500, retryAfter: []string{"0"}, want: unread},
+		{name: "a negative number", status: 500, retryAfter: []string{"-5"}, want: unread},
+		{name: "a fraction", status: 500, retryAfter: []string{"1.5"}, want: unread},
+		{name: "a unit", status: 500, retryAfter: []string{"3s"}, want: unread},
+		{name: "a word", status: 500, retryAfter: []string{"soon"}, want: unread},
+		{name: "an empty line", status: 500, retryAfter: []string{""}, want: unread},
+		{name: "a number of more than 32 bits", status: 500, retryAfter: []string{"4294967296"}, want: unread},
+		{name: "a date that has passed", status: 500, retryAfter: []string{"Wed, 21 Oct 2015 07:28:00 GMT"}, want: unread},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var requests atomic.Int32
+			server := fakeCache(t, always(&requests, tt.status, tt.retryAfter...))
+			client, delays := clientWithoutWaits("")
+
+			_, found, err := open(t, client, server.URL).Lookup(t.Context(), storePath(t, baseName))
+
+			if found || err == nil || requests.Load() != 5 {
+				t.Errorf("Lookup gave found %v and the error %v after %d requests, want 5", found, err, requests.Load())
+			}
+			if !reflect.DeepEqual(*delays, tt.want) {
+				t.Errorf("Lookup waited %v between its attempts, want %v", *delays, tt.want)
+			}
+		})
+	}
+}
+
+func TestLookupReadsADateInRetryAfter(t *testing.T) {
+	for _, layout := range []string{http.TimeFormat, time.RFC850, time.ANSIC} {
+		t.Run(layout, func(t *testing.T) {
+			server := fakeCache(t, func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Retry-After", time.Now().Add(30*time.Second).UTC().Format(layout))
+				w.WriteHeader(http.StatusInternalServerError)
+			})
+			client, delays := clientWithoutWaits("")
+
+			_, _, err := open(t, client, server.URL).Lookup(t.Context(), storePath(t, baseName))
+
+			if err == nil || len(*delays) != 4 {
+				t.Fatalf("Lookup gave the error %v and waited %v", err, *delays)
+			}
+			for _, delay := range *delays {
+				if delay <= 20*time.Second || delay > 30*time.Second {
+					t.Errorf("Lookup waited %v for a date 30 seconds ahead", delay)
+				}
+			}
+		})
+	}
+}
+
+// fromAnswer answers every request for a narinfo with a 503, and from the given request on with this Retry-After.
+func fromAnswer(requests *atomic.Int32, first int32, retryAfter string) http.HandlerFunc {
+	return func(w http.ResponseWriter, _ *http.Request) {
+		if requests.Add(1) >= first {
+			w.Header().Set("Retry-After", retryAfter)
+		}
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}
+}
+
+func TestLookupNamesALongRetryAfterThatComesWithItsLastAnswer(t *testing.T) {
+	var requests atomic.Int32
+	server := fakeCache(t, fromAnswer(&requests, maxAttempts, "300"))
+	client, delays := clientWithoutWaits("")
+
+	_, _, err := open(t, client, server.URL).Lookup(t.Context(), storePath(t, baseName))
+
+	if want := "HTTP status 503, and the cache asks to wait 300 seconds, where a lookup waits 60 at most"; err == nil || !strings.Contains(err.Error(), want) {
+		t.Errorf("Lookup gave the error %v, want one that ends in %q", err, want)
+	}
+	if requests.Load() != maxAttempts || len(*delays) != maxAttempts-1 {
+		t.Errorf("Lookup asked %d times and waited %v, want %d requests", requests.Load(), *delays, maxAttempts)
+	}
+}
+
+func TestLookupEndsWhenRetryAfterIsLongerThanItWaits(t *testing.T) {
+	tests := map[string]string{
+		"61":         "HTTP status 503, and the cache asks to wait 61 seconds, where a lookup waits 60 at most",
+		"4294967295": "HTTP status 503, and the cache asks to wait 4294967295 seconds, where a lookup waits 60 at most",
+		time.Now().Add(2 * time.Hour).UTC().Format(http.TimeFormat): " seconds, where a lookup waits 60 at most",
+	}
+	for retryAfter, want := range tests {
+		t.Run(retryAfter, func(t *testing.T) {
+			var requests atomic.Int32
+			server := fakeCache(t, always(&requests, http.StatusServiceUnavailable, retryAfter))
+			client, delays := clientWithoutWaits("")
+
+			_, found, err := open(t, client, server.URL).Lookup(t.Context(), storePath(t, baseName))
+
+			if found || err == nil || !strings.Contains(err.Error(), want) {
+				t.Errorf("Lookup gave found %v and the error %v", found, err)
+			}
+			if requests.Load() != 1 || len(*delays) != 0 {
+				t.Errorf("Lookup asked %d times and waited %v, want 1 request and no wait", requests.Load(), *delays)
 			}
 		})
 	}
