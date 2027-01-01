@@ -10,6 +10,7 @@ NixOS VM tests. `default.nix` turns every other `*.nix` file in this directory i
 | `check.nix` | `nix-ready check` with the node's Nix, a cache that `nix copy` fills, and two proxies |
 | `nix-fast-build-*.nix` | What nix-fast-build does today, one behaviour per file |
 | `nix-fast-build-fixed.patch` | The fix for SIGTERM that `default.nix` adds to upstream's build |
+| `remembered-miss.nix` | A consumer's Nix that asked a cache too early: it fails with Nix's defaults and fetches with [`narinfo-cache-negative-ttl = 0`](https://nix.dev/manual/nix/latest/command-ref/conf-file.html#conf-narinfo-cache-negative-ttl) |
 
 A test is a [`runNixOSTest`](https://nixos.org/manual/nixpkgs/unstable/#tester-runNixOSTest) module: `name`, `nodes`, `testScript`. It also gets `package`, `jobs` (the path of `harness/jobs.nix`), `cache` (the URL of a binary cache inside the VM, empty until the test uploads to it) and two builds of nix-fast-build, `nix-fast-build-upstream` and `nix-fast-build-fixed`.
 
