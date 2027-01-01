@@ -74,7 +74,10 @@ func NewClient(storeDir storepath.Dir, netrcFile string, proxies proxy.Variables
 		proxies:   proxies,
 		// http.DefaultTransport would read the environment itself, and pick a proxy by Go's rules.
 		transport: &http.Transport{
-			Proxy: func(request *http.Request) (*url.URL, error) { return proxyOf(request.Context()), nil },
+			Proxy:       func(request *http.Request) (*url.URL, error) { return proxyOf(request.Context()), nil },
+			DialContext: host.Dial,
+			// With a dial function of its own, a transport asks an HTTPS cache over HTTP/1.1.
+			ForceAttemptHTTP2: true,
 			// Go's own error for a tunnel that the proxy refuses is the text that the proxy sent.
 			OnProxyConnectResponse: func(_ context.Context, _ *url.URL, _ *http.Request, answer *http.Response) error {
 				if answer.StatusCode != http.StatusOK {
@@ -94,8 +97,7 @@ func NewClient(storeDir storepath.Dir, netrcFile string, proxies proxy.Variables
 	}
 	// To a transport a SOCKS proxy is no proxy: in one pool, its connections would pass for direct ones.
 	client.socks = &http.Transport{
-		DialContext: client.dialSOCKS,
-		// With a dial function of its own, a transport asks an HTTPS cache over HTTP/1.1.
+		DialContext:         client.dialSOCKS,
 		ForceAttemptHTTP2:   true,
 		IdleConnTimeout:     idleTimeout,
 		MaxIdleConns:        maxIdleConnections,

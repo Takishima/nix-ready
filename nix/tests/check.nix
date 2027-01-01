@@ -105,6 +105,14 @@
         status, out = machine.execute(f"{spelled} {nix} path-info --store http://b%C3%BCcher.localhost {dependent} 2>&1")
         assert status != 0 and "URL using bad/illegal format" in out, out
 
+    with subtest("check finds a proxy at localhost on this machine where the hosts file names another, as Nix does"):
+        machine.succeed("echo 192.0.2.1 localhost > /tmp/hosts && mkdir /tmp/no-nscd")
+        # nscd keeps answering from the old hosts file, so its socket is hidden as well.
+        elsewhere = "unshare --mount sh -c 'mount --bind /tmp/hosts /etc/hosts && mount --bind /tmp/no-nscd /run/nscd && exec \"$@\"' sh env http_proxy=http://localhost:8888"
+        out = machine.succeed(f"{elsewhere} {check} --cache http://localhost {dependent}")
+        assert out == "ready\n", out
+        machine.succeed(f"{elsewhere} {nix_that_remembers_nothing} path-info --store http://localhost {dependent}")
+
     limited = "--cache http://localhost/limited"
     asks_to_wait = "HTTP status 503, and the cache asks to wait 120 seconds, where a lookup waits 60 at most"
 
