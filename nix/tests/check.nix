@@ -1,5 +1,6 @@
 # nix-ready check, with the node's Nix, a cache that `nix copy` fills and signs, a path that
-# no key signed, two proxies, a cache that asks to wait and nix-fast-build's result file.
+# no key signed, a NAR file that is gone, two proxies, a cache that asks to wait and
+# nix-fast-build's result file.
 {
   lib,
   jobs,
@@ -99,6 +100,24 @@
         assert out == "ready\n", out
         machine.succeed(f"nix-store --realise {hello}")
 
+    nar_of_hello = "${lib.removePrefix "file://" cache}/" + machine.succeed(f"sed -n 's/^URL: //p' {narinfo_of_hello}").strip()
+    machine.succeed(f"nix-store --delete {hello}", f"mv {nar_of_hello} /tmp/hello.nar")
+
+    with subtest("check finds that a NAR file is gone only with --nar-files, and Nix does not fetch the path"):
+        out = machine.succeed(f"{check} {hello}")
+        assert out == "ready\n", out
+        status, out = machine.execute(f"{check} --nar-files {hello}")
+        assert status == 1, out
+        assert out == f"no NAR file {hello}\nnot ready: 1 path has no NAR file\n", out
+        status, out = machine.execute(f"nix-store --realise {hello} 2>&1")
+        assert status != 0 and "does not exist in binary cache" in out, out
+
+    with subtest("with --nar-files, check says ready once the NAR file is back, and Nix fetches the path"):
+        machine.succeed(f"mv /tmp/hello.nar {nar_of_hello}")
+        out = machine.succeed(f"{check} --nar-files {hello}")
+        assert out == "ready\n", out
+        machine.succeed(f"nix-store --realise {hello}")
+
     with subtest("check asks a cache through the proxy of the environment, as Nix does"):
         machine.succeed("systemctl start nginx tinyproxy")
         machine.wait_for_open_port(80)
@@ -187,6 +206,7 @@
             "status": "notReady",
             "missing": [dependency],
             "untrusted": [],
+            "noNarFile": [],
             "allowedMissing": [],
             "unknown": [],
         }, out
