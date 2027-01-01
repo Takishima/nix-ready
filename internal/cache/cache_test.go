@@ -1143,6 +1143,10 @@ func TestLookupAfterARedirect(t *testing.T) {
 			seen: []string{"example.com/moved login=: referer="},
 		},
 		{
+			name: "no login in clear after a redirect through https", cache: "http://first.example", target: "https://example.com/signed",
+			seen: []string{"second.example/moved login=: referer="},
+		},
+		{
 			name: "no Referer with a signature", cache: "http://first.example", target: "/signed?X-Amz-Signature=s1gnature",
 			seen: []string{"second.example/moved login=bob:two referer="},
 		},
