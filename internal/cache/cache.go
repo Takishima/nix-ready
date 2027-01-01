@@ -19,6 +19,7 @@ import (
 	"github.com/Takishima/nix-ready/internal/narinfo"
 	"github.com/Takishima/nix-ready/internal/proxy"
 	"github.com/Takishima/nix-ready/internal/storepath"
+	"github.com/Takishima/nix-ready/internal/untrusted"
 )
 
 const (
@@ -206,11 +207,11 @@ func readCacheInfo(cacheInfo string, want storepath.Dir) (priority int, err erro
 		switch name {
 		case "StoreDir":
 			if value != string(want) {
-				return 0, fmt.Errorf("it is for the store directory %q, not %q", value, want)
+				return 0, fmt.Errorf("it is for the store directory %s, not %q", untrusted.Quote(value), want)
 			}
 		case "Priority":
 			if priority, err = leadingInt(value); err != nil {
-				return 0, fmt.Errorf("its Priority %q does not start with a number of 32 bits", value)
+				return 0, fmt.Errorf("its Priority %s does not start with a number of 32 bits", untrusted.Quote(value))
 			}
 		}
 	}

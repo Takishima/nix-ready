@@ -13,6 +13,8 @@ import (
 
 	"github.com/andybalholm/brotli"
 	"github.com/klauspost/compress/zstd"
+
+	"github.com/Takishima/nix-ready/internal/untrusted"
 )
 
 const (
@@ -42,7 +44,7 @@ func decode(content []byte, headers []string) ([]byte, error) {
 		}
 		decoded, err := decodeOne(name, content)
 		if err != nil {
-			return nil, fmt.Errorf("cannot undo the Content-Encoding %q: %w", name, err)
+			return nil, fmt.Errorf("cannot undo the Content-Encoding %s: %w", untrusted.Quote(name), err)
 		}
 		content = decoded
 	}

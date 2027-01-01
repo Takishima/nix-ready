@@ -97,6 +97,7 @@ func TestParse(t *testing.T) {
 		{name: "broken base name", path: "/nix/store/" + hash, wantErr: `no "-" separates a hash from a name`},
 		{name: "trailing slash", path: "/nix/store/" + baseName + "/", wantErr: `"/" follows the name`},
 		{name: "path below a store path", path: "/nix/store/" + baseName + "/bin/hello", wantErr: `"/bin/hello" follows the name`},
+		{name: "a megabyte below a store path", path: "/nix/store/" + baseName + "/" + strings.Repeat("a", 1<<20), wantErr: `"/` + strings.Repeat("a", 63) + `"... follows the name`},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

@@ -230,6 +230,7 @@ func TestLookup(t *testing.T) {
 		{name: "a file that is no narinfo", answer: respond(200, "<html>"), failure: narinfoFile},
 		{name: "an encoding that Nix does not decode", answer: encoded(helloNarinfo, "bzip2"), failure: `Content-Encoding "bzip2"`},
 		{name: "a body that is not in its encoding", answer: encoded(helloNarinfo, "gzip"), failure: `Content-Encoding "gzip"`},
+		{name: "an encoding with a name of a kilobyte", answer: encoded(helloNarinfo, strings.Repeat("x", 1000)), failure: `Content-Encoding "` + strings.Repeat("x", 64) + `"...`},
 		{
 			name:    "six encodings",
 			answer:  encoded(helloNarinfo, "none, none, none, none, none, none"),
@@ -310,6 +311,7 @@ func TestOpenReadsCacheInfo(t *testing.T) {
 		{name: "another store directory", answer: respond(200, "StoreDir: /gnu/store\n"), failure: `"/gnu/store"`},
 		{name: "a slash after the store directory", answer: respond(200, "StoreDir: /nix/store/\n"), failure: `"/nix/store/"`},
 		{name: "a second StoreDir line", answer: respond(200, storeDirLine+"StoreDir: /gnu/store\n"), failure: `"/gnu/store"`},
+		{name: "a store directory of a megabyte", answer: respond(200, "StoreDir: /"+strings.Repeat("a", 1<<20)+"\n"), failure: `"/` + strings.Repeat("a", 63) + `"...`},
 		{name: "404", answer: respond(404, ""), failure: "not a binary cache"},
 		{name: "410", answer: respond(410, ""), failure: "not a binary cache"},
 		{name: "403", answer: respond(403, ""), failure: "refuses"},
@@ -354,6 +356,7 @@ func TestOpenReadsThePriority(t *testing.T) {
 		{name: "two signs", cacheInfo: "Priority: +-5\n", failure: `its Priority "+-5"`},
 		{name: "an empty line", cacheInfo: "Priority:\n", failure: `its Priority ""`},
 		{name: "more than 32 bits", cacheInfo: "Priority: 2147483648\n", failure: `its Priority "2147483648"`},
+		{name: "a megabyte", cacheInfo: "Priority: " + strings.Repeat("x", 1<<20) + "\n", failure: `its Priority "` + strings.Repeat("x", 64) + `"...`},
 		{name: "in the address", cacheInfo: storeDirLine, query: "?priority=5", priority: 5},
 		{name: "in the address and in a line", cacheInfo: "Priority: 40\n", query: "?priority=%2d5", priority: -5},
 		{name: "twice in the address", cacheInfo: storeDirLine, query: "?priority=5&priority=15", priority: 5},
