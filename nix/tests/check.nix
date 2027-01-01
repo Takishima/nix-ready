@@ -66,8 +66,18 @@
         assert out == "ready\n", out
         machine.succeed(f"{through_proxy} {nix} path-info --store http://localhost {dependent}")
 
+    narinfo = dependency.removeprefix("/nix/store/")[:32] + ".narinfo"
+
+    with subtest("check quotes no more than 64 bytes of a value from a narinfo"):
+        machine.succeed(
+            f"sed -i 's/^Compression: .*/Compression: {'A' * 1000}/' ${lib.removePrefix "file://" cache}/{narinfo}"
+        )
+        status, out = machine.execute(f"{check} --cache ${cache} {dependent}")
+        problem = f'Compression: "{"A" * 64}"... is not a compression method that Nix knows'
+        assert status == 2, out
+        assert out == f"unknown {dependency}: {narinfo} in ${cache}: line 3: {problem}\n", out
+
     with subtest("check names a dependency whose narinfo is gone, and exits with 1"):
-        narinfo = dependency.removeprefix("/nix/store/")[:32] + ".narinfo"
         machine.succeed("rm ${lib.removePrefix "file://" cache}/" + narinfo)
         status, out = machine.execute(f"{check} --cache ${cache} {dependent}")
         assert status == 1, out

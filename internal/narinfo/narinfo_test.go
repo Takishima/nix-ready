@@ -142,7 +142,7 @@ func TestParse(t *testing.T) {
 		{name: "StorePath in another store", text: replace(storePathLine, "StorePath: /gnu/store/"+self+"\n"), wantErr: `line 1: StorePath: "/gnu/store/` + self + `" is not a store path: it is not in /nix/store`},
 		{name: "StorePath with a trailing slash", text: replace(storePathLine, "StorePath: /nix/store/"+self+"/\n"), want: requiredOnly},
 		{name: "StorePath with a doubled slash", text: replace(storePathLine, "StorePath: /nix/store//"+self+"\n"), want: requiredOnly},
-		{name: "StorePath below a store path", text: replace(storePathLine, "StorePath: /nix/store/"+self+"/bin/hello\n"), wantErr: `line 1: StorePath: "/nix/store/` + self + `/bin/hello" is not a store path: "/bin/hello" follows the name`},
+		{name: "StorePath below a store path", text: replace(storePathLine, "StorePath: /nix/store/"+self+"/bin/hello\n"), wantErr: `line 1: StorePath: "/nix/store/` + self + `/bin/hel"... is not a store path: "/bin/hello" follows the name`},
 		{name: "StorePath is a base name", text: replace(storePathLine, "StorePath: "+self+"\n"), wantErr: `line 1: StorePath: "` + self + `" is not a store path: it is not in /nix/store`},
 		{name: "absolute URL with a query", text: replace(urlLine, "URL: https://cache.example.org/nar/hello.nar.xz?download=1\n"), want: parsed{storePath: requiredOnly.storePath, url: "https://cache.example.org/nar/hello.nar.xz?download=1"}},
 
@@ -159,7 +159,7 @@ func TestParse(t *testing.T) {
 		{name: "the same reference twice", text: required + "References: " + self + " " + dependency + " " + self + "\n", want: withReferences(self, dependency)},
 		{name: "empty References", text: required + "References: \n", want: requiredOnly},
 		{name: "several spaces around references", text: required + "References:  " + dependency + "  " + self + " \n", want: withReferences(self, dependency)},
-		{name: "tab between references", text: required + "References: " + dependency + "\t" + self + "\n", wantErr: `line 5: References: "` + dependency + `\t` + self + `" is not the base name of a store path: the name contains "\t", which is not an ASCII letter, a digit or one of +-._?=`},
+		{name: "tab between references", text: required + "References: " + dependency + "\t" + self + "\n", wantErr: `line 5: References: "` + dependency + `\t` + self[:20] + `"... is not the base name of a store path: the name contains "\t", which is not an ASCII letter, a digit or one of +-._?=`},
 		{name: "reference in full", text: required + "References: /nix/store/" + dependency + "\n", wantErr: `line 5: References: "/nix/store/` + dependency + `" is not the base name of a store path: the hash is 43 bytes long, not 32`},
 		{name: "second References after one that names a path", text: required + "References: " + dependency + "\nReferences: " + self + "\n", wantErr: "line 6: References: an earlier References line already names a path"},
 		{name: "empty References after one that names a path", text: required + "References: " + dependency + "\nReferences: \n", wantErr: "line 6: References: an earlier References line already names a path"},
@@ -213,6 +213,25 @@ func TestParse(t *testing.T) {
 				t.Errorf("got %+v beside the error, want nothing", info)
 			}
 		})
+	}
+}
+
+func TestAnErrorHoldsNoMoreThan64BytesOfAValue(t *testing.T) {
+	megabyte := strings.Repeat("a", 1<<20)
+	for _, line := range []string{
+		"StorePath: " + megabyte,
+		"StorePath: /nix/store/" + self + "/" + megabyte,
+		"Compression: " + megabyte,
+		"FileSize: " + megabyte,
+		"NarSize: " + megabyte,
+		"References: " + megabyte,
+		"Deriver: " + megabyte,
+		"Sig: " + megabyte + " :YWJj",
+	} {
+		_, err := Parse(nixStore, required+line+"\n")
+		if err == nil || len(err.Error()) > 250 || !strings.Contains(err.Error(), strings.Repeat("a", 60)+`"...`) {
+			t.Errorf("%.20s: got the error %.300v, want one of at most 250 bytes with a value that is cut", line, err)
+		}
 	}
 }
 

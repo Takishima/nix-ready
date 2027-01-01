@@ -9,6 +9,8 @@ import (
 	"strconv"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/Takishima/nix-ready/internal/untrusted"
 )
 
 const (
@@ -51,7 +53,7 @@ func (d Dir) Parse(path string) (Path, error) {
 		return Path{}, &ParseError{path, "is not a store path: " + err.Error()}
 	}
 	if isBelow {
-		return Path{}, &ParseError{path, "is not a store path: " + strconv.Quote("/"+below) + " follows the name"}
+		return Path{}, &ParseError{path, "is not a store path: " + untrusted.Quote("/"+below) + " follows the name"}
 	}
 	return Path{baseName}, nil
 }

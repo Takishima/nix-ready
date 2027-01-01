@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/Takishima/nix-ready/internal/storepath"
+	"github.com/Takishima/nix-ready/internal/untrusted"
 )
 
 type Info struct {
@@ -65,7 +66,7 @@ func Parse(storeDir storepath.Dir, text string) (Info, error) {
 			info.URL = value
 		case "Compression":
 			if value != "" && !slices.Contains(compressionMethods, value) {
-				err = fmt.Errorf("%q is not a compression method that Nix knows", value)
+				err = fmt.Errorf("%s is not a compression method that Nix knows", untrusted.Quote(value))
 			}
 		case "FileSize":
 			_, err = parseSize(value)
@@ -94,7 +95,7 @@ func Parse(storeDir storepath.Dir, text string) (Info, error) {
 			haveContentAddress = value != ""
 		}
 		if err != nil {
-			return Info{}, fmt.Errorf("line %d: %s: %w", line, name, err)
+			return Info{}, fmt.Errorf("line %d: %s: %w", line, name, withShortQuote(err))
 		}
 
 		line += strings.Count(rest[:len(rest)-len(next)], "\n")
@@ -119,11 +120,19 @@ func Parse(storeDir storepath.Dir, text string) (Info, error) {
 	return info, nil
 }
 
+func withShortQuote(err error) error {
+	var refused *storepath.ParseError
+	if errors.As(err, &refused) {
+		return fmt.Errorf("%s %s", untrusted.Quote(refused.Text), refused.Problem)
+	}
+	return err
+}
+
 // Nix reads a size with boost::lexical_cast, which takes one leading "+".
 func parseSize(value string) (uint64, error) {
 	size, err := strconv.ParseUint(strings.TrimPrefix(value, "+"), 10, 64)
 	if err != nil {
-		return 0, fmt.Errorf("%q is not a whole number below 2^64", value)
+		return 0, fmt.Errorf("%s is not a whole number below 2^64", untrusted.Quote(value))
 	}
 	return size, nil
 }
@@ -156,7 +165,7 @@ func parseSignature(value string) (Signature, error) {
 	case keyName == "":
 		return Signature{}, errors.New("the key name is empty")
 	case strings.ContainsFunc(keyName, isSpaceOrControl):
-		return Signature{}, fmt.Errorf("the key name %q contains a space or a control character", keyName)
+		return Signature{}, fmt.Errorf("the key name %s contains a space or a control character", untrusted.Quote(keyName))
 	}
 	decoded, err := decodeBase64(encoded)
 	switch {
