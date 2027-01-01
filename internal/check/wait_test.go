@@ -110,6 +110,34 @@ func TestWaitAsksAgainForAPathThatNoTrustedKeyHasSigned(t *testing.T) {
 	})
 }
 
+func TestWaitAsksAgainForAPathWithoutItsNARFile(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cache := newCache(t, "/nix/store")
+		cache.hold(app, lib)
+		cache.hold(lib)
+		cache.holdNAR(lib)
+		later(2*time.Second, func() { cache.holdNAR(app) })
+		request := Request{StoreDir: "/nix/store", Caches: []string{cache.address()}, Paths: []string{cache.in(app)}, AcceptUnsigned: true, NARFiles: true}
+		var noNARFile [][]string
+		start := time.Now()
+
+		report, err := Wait(t.Context(), request, time.Hour, func(progress Progress) error {
+			noNARFile = append(noNARFile, progress.NoNARFile)
+			return nil
+		})
+
+		if err != nil || len(report.Missing)+len(report.NoNARFile)+len(report.Unknown) != 0 {
+			t.Errorf("Wait() = %+v, %v, want a report that is ready", report, err)
+		}
+		if want := [][]string{{cache.in(app)}, {cache.in(app)}}; !reflect.DeepEqual(noNARFile, want) {
+			t.Errorf("the looks gave %q as without a NAR file, want %q", noNARFile, want)
+		}
+		if waited := time.Since(start); waited != 3*time.Second {
+			t.Errorf("Wait took %v, want 3s", waited)
+		}
+	})
+}
+
 // Nix's daemon may trust the key that signed the path. Until then another signature may come.
 func TestWaitAsksAgainForASignatureThatAKeyFileOutOfReachMayCover(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {

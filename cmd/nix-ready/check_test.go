@@ -101,6 +101,17 @@ func (c fileCache) holdUnsigned(baseName string, references ...string) {
 	c.write(baseName[:32]+".narinfo", c.unsigned(baseName, references...))
 }
 
+// holdNAR writes the file that the narinfo of hold names.
+func (c fileCache) holdNAR(baseNames ...string) {
+	c.t.Helper()
+	if err := os.MkdirAll(filepath.Join(c.folder, "nar"), 0o700); err != nil {
+		c.t.Fatal(err)
+	}
+	for _, baseName := range baseNames {
+		c.write("nar/"+baseName[:32]+".nar", "a NAR file")
+	}
+}
+
 func (c fileCache) unsigned(baseName string, references ...string) string {
 	return "StorePath: " + c.in(baseName) + "\n" +
 		"URL: nar/" + baseName[:32] + ".nar\n" +
@@ -140,7 +151,7 @@ func TestCheckSaysReady(t *testing.T) {
 	wantOutcome(t, code, stdout, stderr, 0, "ready\n", "")
 
 	code, stdout, stderr = invoke(t, machine(cache), "", "check", "--json", cache.in(app))
-	wantOutcome(t, code, stdout, stderr, 0, `{"type":"result","status":"ready","missing":[],"untrusted":[],"allowedMissing":[],"unknown":[]}`+"\n", "")
+	wantOutcome(t, code, stdout, stderr, 0, `{"type":"result","status":"ready","missing":[],"untrusted":[],"noNarFile":[],"allowedMissing":[],"unknown":[]}`+"\n", "")
 }
 
 func TestCheckSaysNotReadyAndNamesWhatIsMissing(t *testing.T) {
@@ -153,7 +164,7 @@ func TestCheckSaysNotReadyAndNamesWhatIsMissing(t *testing.T) {
 
 	code, stdout, stderr = invoke(t, machine(cache), "", "check", cache.in(app), "--json")
 	wantOutcome(t, code, stdout, stderr, 1, fmt.Sprintf(
-		`{"type":"result","status":"notReady","missing":[%q,%q],"untrusted":[],"allowedMissing":[],"unknown":[]}`+"\n", cache.in(lib), cache.in(doc)), "")
+		`{"type":"result","status":"notReady","missing":[%q,%q],"untrusted":[],"noNarFile":[],"allowedMissing":[],"unknown":[]}`+"\n", cache.in(lib), cache.in(doc)), "")
 }
 
 func TestCheckListsAPathThatMayBeMissingApart(t *testing.T) {
@@ -171,7 +182,7 @@ func TestCheckListsAPathThatMayBeMissingApart(t *testing.T) {
 
 	code, stdout, stderr = invoke(t, machine(cache), "", append(allowBoth, "--json")...)
 	wantOutcome(t, code, stdout, stderr, 0, fmt.Sprintf(
-		`{"type":"result","status":"ready","missing":[],"untrusted":[],"allowedMissing":[%q,%q],"unknown":[]}`+"\n", cache.in(lib), cache.in(doc)), "")
+		`{"type":"result","status":"ready","missing":[],"untrusted":[],"noNarFile":[],"allowedMissing":[%q,%q],"unknown":[]}`+"\n", cache.in(lib), cache.in(doc)), "")
 }
 
 func TestCheckSaysNotReadyAndNamesWhatNoTrustedKeySigned(t *testing.T) {
@@ -185,7 +196,7 @@ func TestCheckSaysNotReadyAndNamesWhatNoTrustedKeySigned(t *testing.T) {
 
 	code, stdout, stderr = invoke(t, machine(cache), "", "check", "--json", cache.in(app))
 	wantOutcome(t, code, stdout, stderr, 1, fmt.Sprintf(
-		`{"type":"result","status":"notReady","missing":[%q],"untrusted":[%q],"allowedMissing":[],"unknown":[]}`+"\n", cache.in(doc), cache.in(lib)), "")
+		`{"type":"result","status":"notReady","missing":[%q],"untrusted":[%q],"noNarFile":[],"allowedMissing":[],"unknown":[]}`+"\n", cache.in(doc), cache.in(lib)), "")
 
 	cache.holdUnsigned(doc)
 	code, stdout, stderr = invoke(t, machine(cache), "", "check", cache.in(app))
@@ -194,6 +205,36 @@ func TestCheckSaysNotReadyAndNamesWhatNoTrustedKeySigned(t *testing.T) {
 
 	code, stdout, stderr = invoke(t, machine(cache), "", "check", cache.in(app), "--allow-missing", cache.in(lib), "--allow-missing", cache.in(doc))
 	wantOutcome(t, code, stdout, stderr, 0, "missing on purpose "+cache.in(lib)+"\nmissing on purpose "+cache.in(doc)+"\nready\n", "")
+}
+
+func TestCheckLooksForNARFilesOnRequest(t *testing.T) {
+	cache := newCache(t, "/nix/store")
+	cache.hold(app, lib, doc)
+	cache.hold(lib)
+	cache.holdNAR(app)
+
+	code, stdout, stderr := invoke(t, machine(cache), "", "check", cache.in(app))
+	wantOutcome(t, code, stdout, stderr, 1, "missing "+cache.in(doc)+"\nnot ready: 1 path is in no cache\n", "")
+
+	code, stdout, stderr = invoke(t, machine(cache), "", "check", "--nar-files", cache.in(app))
+	wantOutcome(t, code, stdout, stderr, 1, "no NAR file "+cache.in(lib)+"\nmissing "+cache.in(doc)+
+		"\nnot ready: 1 path is in no cache, 1 path has no NAR file\n", "")
+
+	code, stdout, stderr = invoke(t, machine(cache), "", "check", "--nar-files", "--json", cache.in(app))
+	wantOutcome(t, code, stdout, stderr, 1, fmt.Sprintf(
+		`{"type":"result","status":"notReady","missing":[%q],"untrusted":[],"noNarFile":[%q],"allowedMissing":[],"unknown":[]}`+"\n", cache.in(doc), cache.in(lib)), "")
+
+	cache.hold(doc)
+	code, stdout, stderr = invoke(t, machine(cache), "", "check", "--nar-files", cache.in(app))
+	wantOutcome(t, code, stdout, stderr, 1,
+		"no NAR file "+cache.in(lib)+"\nno NAR file "+cache.in(doc)+"\nnot ready: 2 paths have no NAR file\n", "")
+
+	code, stdout, stderr = invoke(t, machine(cache), "", "check", "--nar-files", cache.in(app), "--allow-missing", cache.in(lib), "--allow-missing", cache.in(doc))
+	wantOutcome(t, code, stdout, stderr, 0, "missing on purpose "+cache.in(lib)+"\nmissing on purpose "+cache.in(doc)+"\nready\n", "")
+
+	cache.holdNAR(lib, doc)
+	code, stdout, stderr = invoke(t, machine(cache), "", "check", "--nar-files", cache.in(app))
+	wantOutcome(t, code, stdout, stderr, 0, "ready\n", "")
 }
 
 func TestCheckTakesAPathWithoutASignatureWhereNixWould(t *testing.T) {
@@ -278,7 +319,7 @@ func TestCheckExitsWithTwoWhenACacheGivesNoAnswer(t *testing.T) {
 
 	code, stdout, stderr = invoke(t, machine(cache), "", append(args, "--json")...)
 	wantOutcome(t, code, stdout, stderr, 2, fmt.Sprintf(
-		`{"type":"result","status":"unknown","missing":[],"untrusted":[],"allowedMissing":[],"unknown":[{"path":%q,"error":%q}]}`+"\n", cache.in(lib), failure),
+		`{"type":"result","status":"unknown","missing":[],"untrusted":[],"noNarFile":[],"allowedMissing":[],"unknown":[{"path":%q,"error":%q}]}`+"\n", cache.in(lib), failure),
 		"nix-ready: 1 path could not be looked up\n")
 }
 
@@ -558,8 +599,9 @@ func TestCheckExplainsItsFlags(t *testing.T) {
 		"--cache url", "--stdin", "--from-result file", "--allow-missing path", "--outputs-only", "--json",
 		"--trusted-public-key key", "--no-check-sigs", "Nix takes a path from a cache when a trusted key has signed it",
 		"Nix's daemon may trust other keys", "Name its keys with --trusted-public-key then",
-		"1  not ready: a path is in no cache, or in none with a trusted signature",
-		"do not fail when no cache holds this", "or none with a trusted", "still need no signature",
+		"--nar-files", "it learns that the file is there and not empty, not that it is whole",
+		"1  not ready: a path is in no cache, in none with a trusted signature, or\n     with --nar-files in none with its NAR file",
+		"do not fail when no cache holds this", "none with a trusted signature,", "or none with its NAR file", "still need no signature",
 	} {
 		if !strings.Contains(stderr, text) {
 			t.Errorf("the help does not say %q:\n%s", text, stderr)

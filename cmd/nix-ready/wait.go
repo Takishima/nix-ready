@@ -41,8 +41,9 @@ Flags:
 %s` + environmentUsage + `
 Exit codes:
   0  ready
-  1  at the last look before the time limit, a path is still in no cache, or
-     in none with a trusted signature
+  1  at the last look before the time limit, a path is still in no cache, in
+     none with a trusted signature, or with --nar-files in none with its NAR
+     file
   2  an error, also when a cache gave no answer about a path at the last look,
      when the time limit passed during the first look or during a look that
      had found a path, and after SIGINT or SIGTERM
@@ -55,6 +56,7 @@ type progressLine struct {
 	Type            string       `json:"type"`
 	MissingCount    int          `json:"missingCount"`
 	UntrustedCount  int          `json:"untrustedCount"`
+	NoNARFileCount  int          `json:"noNarFileCount"`
 	UnknownCount    int          `json:"unknownCount"`
 	FirstUnknown    *unknownPath `json:"firstUnknown,omitempty"`
 	NextLookSeconds int          `json:"nextLookSeconds"`
@@ -149,6 +151,7 @@ func printProgressJSON(stdout io.Writer, progress check.Progress) error {
 		Type:            "progress",
 		MissingCount:    len(progress.Missing),
 		UntrustedCount:  len(progress.Untrusted),
+		NoNARFileCount:  len(progress.NoNARFile),
 		UnknownCount:    len(progress.Unknown),
 		NextLookSeconds: wholeSeconds(progress.NextLook),
 	}

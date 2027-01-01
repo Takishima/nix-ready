@@ -31,14 +31,18 @@ type Request struct {
 	AcceptUnsigned bool
 	// A path needs a signature by one of the keys. Without Keys no signature counts.
 	Keys *trust.Keys
+	// With NARFiles a path also needs its NAR file in the cache that Nix would take it from.
+	NARFiles bool
 }
 
-// Report lists full paths, sorted. It is ready when Missing, Untrusted and Unknown are empty.
+// Report lists full paths, sorted. It is ready when Missing, Untrusted, NoNARFile and Unknown are empty.
 type Report struct {
 	Missing []string
 	// A cache holds these, but Nix would not take them: they need a signature by a trusted key.
 	Untrusted []string
-	// These are missing or untrusted. What they reference is not checked.
+	// Nix would take these from a cache, but no such cache has their NAR file.
+	NoNARFile []string
+	// These are missing, untrusted or without a NAR file. What they reference is not checked.
 	MissingOnPurpose []string
 	Unknown          []Failure
 }
@@ -87,7 +91,8 @@ func newLooker(request Request) (*looker, error) {
 	for _, path := range mayBeMissing {
 		onPurpose[path.BaseName()] = true
 	}
-	return &looker{dir, closure.NewWalker(client, request.Caches, paths, closure.Options{OutputsOnly: request.OutputsOnly}), request.Keys, onPurpose}, nil
+	options := closure.Options{OutputsOnly: request.OutputsOnly, NARFiles: request.NARFiles}
+	return &looker{dir, closure.NewWalker(client, request.Caches, paths, options), request.Keys, onPurpose}, nil
 }
 
 func (l *looker) look(ctx context.Context) (Report, error) {
@@ -104,7 +109,11 @@ func (l *looker) look(ctx context.Context) (Report, error) {
 	}
 	missing, missingOnPurpose := l.split(walked.MissingSoFar)
 	untrusted, untrustedOnPurpose := l.split(walked.Untrusted)
-	report := Report{Missing: missing, Untrusted: untrusted, MissingOnPurpose: append(missingOnPurpose, untrustedOnPurpose...)}
+	noNARFile, noNARFileOnPurpose := l.split(walked.NoNARFile)
+	report := Report{
+		Missing: missing, Untrusted: untrusted, NoNARFile: noNARFile,
+		MissingOnPurpose: slices.Concat(missingOnPurpose, untrustedOnPurpose, noNARFileOnPurpose),
+	}
 	slices.Sort(report.MissingOnPurpose)
 	for _, failure := range walked.Unknown {
 		report.Unknown = append(report.Unknown, Failure{l.dir.Join(failure.Path), failure.Err})

@@ -55,6 +55,15 @@ func (c fileCache) holdSigned(baseName string, references ...string) {
 	c.write(baseName[:32]+".narinfo", trusttest.Sign(c.t, c.storeDir, c.unsigned(baseName, references...)))
 }
 
+// holdNAR writes the file that the narinfo of hold names.
+func (c fileCache) holdNAR(baseName string) {
+	c.t.Helper()
+	if err := os.MkdirAll(filepath.Join(c.folder, "nar"), 0o700); err != nil {
+		c.t.Fatal(err)
+	}
+	c.write("nar/"+baseName[:32]+".nar", "a NAR file")
+}
+
 func (c fileCache) unsigned(baseName string, references ...string) string {
 	return "StorePath: " + c.in(baseName) + "\n" +
 		"URL: nar/" + baseName[:32] + ".nar\n" +
@@ -165,6 +174,33 @@ func TestAPathThatNoTrustedKeySignedIsUntrusted(t *testing.T) {
 		t.Fatal(err)
 	}
 	wantPaths(t, "Untrusted without a key", report.Untrusted, cache.in(app))
+}
+
+func TestAPathWithoutItsNARFileIsSetApartOnRequest(t *testing.T) {
+	cache := newCache(t, "/nix/store")
+	cache.hold(app, lib, glibc, other)
+	cache.hold(lib)
+	cache.hold(glibc)
+	cache.holdNAR(app)
+	cache.holdNAR(other)
+	request := Request{
+		StoreDir:     "/nix/store",
+		Caches:       []string{cache.address()},
+		Paths:        []string{cache.in(app)},
+		MayBeMissing: []string{cache.in(glibc), cache.in(other)},
+	}
+
+	if report := run(t, request); len(report.Missing)+len(report.NoNARFile)+len(report.Unknown) != 0 {
+		t.Errorf("without NARFiles, Run() = %+v, want no path that is not ready", report)
+	}
+
+	request.NARFiles = true
+	report := run(t, request)
+	wantPaths(t, "NoNARFile", report.NoNARFile, cache.in(lib))
+	wantPaths(t, "MissingOnPurpose", report.MissingOnPurpose, cache.in(glibc), cache.in(other))
+	if len(report.Missing)+len(report.Untrusted)+len(report.Unknown) != 0 {
+		t.Errorf("Run() = %+v, want no missing, untrusted or unknown path", report)
+	}
 }
 
 func TestADamagedKeyIsAnErrorOnlyWhereAPathNeedsASignature(t *testing.T) {
