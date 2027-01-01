@@ -1,5 +1,5 @@
-# nix-ready check, with the node's Nix, a cache that `nix copy` fills, two proxies
-# and a result file that nix-fast-build writes.
+# nix-ready check, with the node's Nix, a cache that `nix copy` fills, two proxies,
+# a cache that asks to wait and a result file that nix-fast-build writes.
 {
   lib,
   jobs,
@@ -24,6 +24,11 @@
           if ($remote_addr = 127.0.0.2) { set $proxy socks; }
           if ($proxy = "") { return 403; }
         '';
+        # A cache that limits requests, and asks for a longer wait than a lookup allows.
+        locations."/limited/" = {
+          return = "503";
+          extraConfig = "add_header Retry-After 120 always;";
+        };
       };
     };
     services.tinyproxy.enable = true;
@@ -88,6 +93,23 @@
         wrong_password = "http_proxy=socks5h://:wrong@127.0.0.1:1080"
         status, out = machine.execute(f"{wrong_password} {check} --cache http://127.0.0.1 {dependent} 2>&1")
         assert status == 2 and "the SOCKS proxy refused the login" in out, out
+
+    limited = "--cache http://localhost/limited"
+    asks_to_wait = "HTTP status 503, and the cache asks to wait 120 seconds, where a lookup waits 60 at most"
+
+    def asked_of_the_limited_cache() -> int:
+        return int(machine.succeed("grep --count ' /limited/' /var/log/nginx/access.log").strip())
+
+    with subtest("check asks a cache once when it asks to wait longer than a lookup waits"):
+        status, out = machine.execute(f"{through_proxy} {check} {limited} {dependent} 2>&1")
+        assert status == 2 and asks_to_wait in out and "attempt" not in out, out
+        assert asked_of_the_limited_cache() == 1
+
+    with subtest("wait does not ask that cache again before the time it named"):
+        status, out = machine.execute(f"{through_proxy} nix-ready wait {limited} --timeout 10s {dependent} 2>&1")
+        assert status == 2 and asks_to_wait in out, out
+        assert "http://localhost/limited is not asked again for" in out.splitlines()[-2], out
+        assert asked_of_the_limited_cache() == 2
 
     narinfo = dependency.removeprefix("/nix/store/")[:32] + ".narinfo"
 
