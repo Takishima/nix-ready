@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -77,69 +78,117 @@ func (status tunnelRefused) Error() string {
 	return fmt.Sprintf("HTTP status %d for the tunnel", int(status))
 }
 
+// request is one file asked of a cache over HTTP.
+type request struct {
+	cache, address *url.URL
+	// firstByteOnly asks whether the cache would send the file, not for what it holds.
+	firstByteOnly bool
+	// about names the file in an error.
+	about func(error) error
+}
+
 func (c *Client) overHTTP(cache *url.URL) fetcher {
 	return func(ctx context.Context, file string) ([]byte, answer, error) {
 		address := cache.JoinPath(file)
-		for attempt := 1; ; attempt++ {
-			content, answer, err := c.get(ctx, address)
-			var failure transient
-			switch {
-			case !errors.As(err, &failure):
-				return content, answer, err
-			case failure.retryAfter > maxRetryDelay:
-				return nil, 0, askedToWait{fmt.Errorf("%w, and the cache asks to wait %.0f seconds, where a lookup waits %.0f at most",
-					failure.error, failure.retryAfter.Round(time.Second).Seconds(), maxRetryDelay.Seconds()), failure.retryAfter}
-			case attempt == maxAttempts:
-				return nil, 0, fmt.Errorf("%w, at attempt %d of %d", failure.error, attempt, maxAttempts)
-			}
-			if err := c.sleep(ctx, failure.delayAfter(attempt)); err != nil {
-				return nil, 0, &url.Error{Op: "Get", URL: address.String(), Err: err}
-			}
+		return c.inAttempts(ctx, request{cache: cache, address: address, about: func(err error) error {
+			return &url.Error{Op: "Get", URL: address.String(), Err: err}
+		}})
+	}
+}
+
+// narOverHTTP asks for the first byte of a NAR file, with a GET as Nix sends it: an address
+// that a redirect signs is signed for that method. Its errors leave the address out, which a cache wrote.
+func (c *Client) narOverHTTP(cacheAddress string, cache *url.URL) fetcher {
+	return func(ctx context.Context, reference string) ([]byte, answer, error) {
+		address, err := narAddress(cache, reference)
+		if err != nil {
+			return nil, 0, err
+		}
+		// Nix gives up on a cache for a request that fails, not for a URL that it cannot read.
+		return c.skippedAfterAFailure(cacheAddress, func(ctx context.Context, _ string) ([]byte, answer, error) {
+			return c.inAttempts(ctx, request{cache: cache, address: address, firstByteOnly: true, about: func(err error) error { return err }})
+		})(ctx, reference)
+	}
+}
+
+func (c *Client) inAttempts(ctx context.Context, asked request) ([]byte, answer, error) {
+	for attempt := 1; ; attempt++ {
+		content, answer, err := c.get(ctx, asked)
+		var failure transient
+		switch {
+		case !errors.As(err, &failure):
+			return content, answer, err
+		case failure.retryAfter > maxRetryDelay:
+			return nil, 0, askedToWait{fmt.Errorf("%w, and the cache asks to wait %.0f seconds, where a lookup waits %.0f at most",
+				failure.error, failure.retryAfter.Round(time.Second).Seconds(), maxRetryDelay.Seconds()), failure.retryAfter}
+		case attempt == maxAttempts:
+			return nil, 0, fmt.Errorf("%w, at attempt %d of %d", failure.error, attempt, maxAttempts)
+		}
+		if err := c.sleep(ctx, failure.delayAfter(attempt)); err != nil {
+			return nil, 0, asked.about(err)
 		}
 	}
 }
 
-func (c *Client) get(ctx context.Context, address *url.URL) ([]byte, answer, error) {
-	failure := func(err error) error {
-		return &url.Error{Op: "Get", URL: address.String(), Err: err}
-	}
+func (c *Client) get(ctx context.Context, asked request) ([]byte, answer, error) {
 	ctx, cancel := context.WithTimeout(ctx, c.timeout)
 	defer cancel()
-	response, err := c.follow(ctx, address)
+	response, err := c.follow(ctx, asked)
 	if err != nil {
-		return nil, 0, transientUnlessFinal(failure(err))
+		return nil, 0, transientUnlessFinal(asked.about(err))
 	}
 	defer response.Body.Close()
 
-	switch response.StatusCode {
-	case http.StatusOK:
-	case http.StatusNotFound, http.StatusGone:
+	switch {
+	case response.StatusCode == http.StatusOK:
+	case response.StatusCode == http.StatusPartialContent && asked.firstByteOnly:
+	// An empty file has no first byte, and Nix can take no path from one.
+	case response.StatusCode == http.StatusRequestedRangeNotSatisfiable && asked.firstByteOnly:
 		return nil, missing, nil
-	case http.StatusForbidden:
+	case response.StatusCode == http.StatusNotFound || response.StatusCode == http.StatusGone:
+		return nil, missing, nil
+	case response.StatusCode == http.StatusForbidden:
 		return nil, forbidden, nil
 	default:
-		err := failure(httpStatus(response.StatusCode))
+		err := asked.about(httpStatus(response.StatusCode))
 		if WillNotPass(err) {
 			return nil, 0, err
 		}
 		limitsRequests := response.StatusCode == http.StatusTooManyRequests || response.StatusCode == http.StatusServiceUnavailable
 		return nil, 0, transient{err, limitsRequests, retryAfter(response.Header, time.Now())}
 	}
+	if asked.firstByteOnly {
+		return hasFirstByte(response, asked.about)
+	}
 	content, err := readWhole(response.Body)
 	if err != nil {
-		return nil, 0, transientUnlessFinal(failure(inOwnWords(err)))
+		return nil, 0, transientUnlessFinal(asked.about(inOwnWords(err)))
 	}
 	// Nix does not ask again for an answer that it cannot decode.
 	if content, err = decode(content, response.Header.Values("Content-Encoding")); err != nil {
-		return nil, 0, failure(lasting{err})
+		return nil, 0, asked.about(lasting{err})
 	}
 	return content, found, nil
 }
 
+// hasFirstByte reads no further: a cache that knows no Range header sends the whole file.
+func hasFirstByte(response *http.Response, about func(error) error) ([]byte, answer, error) {
+	// An answer that ends where its connection closes may have been cut before its first byte.
+	saysWhereItEnds := response.ContentLength >= 0 || len(response.TransferEncoding) > 0 || response.ProtoMajor > 1
+	switch read, err := io.ReadFull(response.Body, make([]byte, 1)); {
+	case read == 1:
+		return nil, found, nil
+	case err == io.EOF && response.StatusCode == http.StatusOK && saysWhereItEnds:
+		return nil, missing, nil
+	default:
+		return nil, 0, transientUnlessFinal(about(inOwnWords(err)))
+	}
+}
+
 // follow asks the transport for each address itself: Go's client quotes a Location that it
 // cannot parse in its error and sends the last address on as Referer, signature and all.
-func (c *Client) follow(ctx context.Context, first *url.URL) (*http.Response, error) {
-	address := first
+func (c *Client) follow(ctx context.Context, asked request) (*http.Response, error) {
+	address, overHTTPS := asked.address, asked.cache.Scheme == "https"
 	for redirects := 0; ; redirects++ {
 		request, err := http.NewRequestWithContext(ctx, http.MethodGet, address.String(), nil)
 		if err != nil {
@@ -147,7 +196,13 @@ func (c *Client) follow(ctx context.Context, first *url.URL) (*http.Response, er
 		}
 		// Naming the encodings keeps Go from undoing gzip itself.
 		request.Header.Set("Accept-Encoding", acceptedEncodings)
-		c.authorize(request, first)
+		if asked.firstByteOnly {
+			// Compressed on the way, an empty file has a first byte too.
+			request.Header.Set("Accept-Encoding", "identity")
+			request.Header.Set("Range", "bytes=0-0")
+		}
+		overHTTPS = overHTTPS || address.Scheme == "https"
+		c.authorize(request, overHTTPS)
 		response, err := c.ask(request)
 		if err != nil {
 			if redirects > 0 {
@@ -199,9 +254,9 @@ func (c *Client) ask(request *http.Request) (*http.Response, error) {
 }
 
 // authorize gives a request the login of its own host, as curl does, also after a redirect.
-// Unlike curl, it sends no login in clear once the cache was asked over HTTPS.
-func (c *Client) authorize(request *http.Request, first *url.URL) {
-	if first.Scheme == "https" && request.URL.Scheme != "https" {
+// Unlike curl, it sends none in clear once the cache or an address on the way was asked over HTTPS.
+func (c *Client) authorize(request *http.Request, overHTTPS bool) {
+	if overHTTPS && request.URL.Scheme != "https" {
 		return
 	}
 	if login, password, found := findLogin(c.credentials, request.URL.Hostname()); found {
