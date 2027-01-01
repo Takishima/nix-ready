@@ -21,7 +21,7 @@ func newStrictWalker(t *testing.T, roots []string, caches ...*fakeCache) *Walker
 		addresses = append(addresses, fake.address)
 	}
 	client := cache.NewClient("/nix/store", "", proxy.Variables{}, trust.Policy{Keys: keys})
-	return NewWalker(client, addresses, storePaths(t, roots...), false)
+	return NewWalker(client, addresses, storePaths(t, roots...), Options{})
 }
 
 func (f *fakeCache) holdSigned(t *testing.T, baseName string, references ...string) {
