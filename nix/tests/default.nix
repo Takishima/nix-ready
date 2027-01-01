@@ -26,6 +26,12 @@ let
   };
   inherit (pkgs.extend waitLongerForShell) testers;
 
+  cache = "file:///var/lib/binary-cache";
+
+  # The key pair of that cache. Its secret half signs only what a test VM builds.
+  publicKey = "nix-ready-test-1:sVOZYyDQ9DE/PtDVuFvSSn6x6xb+hDoV0P0Yuv40zIA=";
+  secretKeyFile = pkgs.writeText "nix-ready-test-1.secret" "nix-ready-test-1:nqDUKKvfGBK1/0MHkbdy0rwc/glshZl2nTAz5P405tKxU5ljIND0MT8+0NW4W9JKfrHrFv6EOhXQ/Ri6/jTMgA==";
+
   run =
     file:
     testers.runNixOSTest {
@@ -51,6 +57,9 @@ let
         # With no network, the default cache would only fail slowly.
         nix.settings.substituters = lib.mkForce [ ];
 
+        # A consumer trusts the key of its cache. Nix still requires a signature.
+        nix.settings.trusted-public-keys = [ publicKey ];
+
         # In software, a boot with one CPU can pass the test driver's limit.
         virtualisation.cores = 2;
 
@@ -67,7 +76,9 @@ let
           ;
         jobs = ./harness/jobs.nix;
         # A binary cache inside the VM, empty until a test uploads to it.
-        cache = "file:///var/lib/binary-cache";
+        inherit cache;
+        # The address to upload to: Nix signs what it copies there.
+        signingCache = "${cache}?secret-key=${secretKeyFile}";
       };
     };
 

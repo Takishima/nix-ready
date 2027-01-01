@@ -4,6 +4,7 @@
   lib,
   jobs,
   cache,
+  signingCache,
   nix-fast-build-upstream,
   ...
 }:
@@ -28,7 +29,7 @@ in
         serviceConfig.Type = "oneshot";
         path = [ config.nix.package ];
         script = ''
-          xargs nix --extra-experimental-features nix-command copy --to ${cache} < ${queue}
+          xargs nix --extra-experimental-features nix-command copy --to '${signingCache}' < ${queue}
         '';
       };
     };
@@ -94,7 +95,7 @@ in
     with subtest("with --copy-to, nix-fast-build has uploaded what it built when it returns"):
         status, out = machine.execute(in_cache(logs))
         assert status != 0 and "is not valid" in out, out
-        machine.succeed(build + "'jobs: { inherit (jobs) logs; }' --copy-to ${cache}")
+        machine.succeed(build + "'jobs: { inherit (jobs) logs; }' --copy-to '${signingCache}'")
         machine.succeed(in_cache(logs))
   '';
 }

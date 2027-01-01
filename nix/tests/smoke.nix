@@ -1,9 +1,11 @@
 # The harness itself: the VM cannot reach its host, the daemon builds a job,
 # the cache takes it, and the package runs on the test machine.
 {
+  lib,
   package,
   jobs,
   cache,
+  signingCache,
   ...
 }:
 {
@@ -65,8 +67,15 @@
     with subtest("the cache holds the job only after an upload"):
         status, out = machine.execute(f"{nix} path-info --store ${cache} {job} 2>&1")
         assert status != 0 and "is not valid" in out, out
-        machine.succeed(f"{nix} copy --to ${cache} {job}")
+        machine.succeed(f"{nix} copy --to '${signingCache}' {job}")
         machine.succeed(f"{nix} path-info --store ${cache} {job}")
+
+    with subtest("Nix trusts the signature of an upload, and no path without one"):
+        machine.succeed(f"{nix} store verify --store ${cache} {job}")
+        narinfo = "${lib.removePrefix "file://" cache}/" + job.removeprefix("/nix/store/")[:32] + ".narinfo"
+        machine.succeed(f"sed -i '/^Sig: /d' {narinfo}")
+        status, out = machine.execute(f"{nix} store verify --store ${cache} {job} 2>&1")
+        assert status != 0 and "is untrusted" in out, out
 
     with subtest("nix-ready reports its version"):
         version = machine.succeed("nix-ready --version")
