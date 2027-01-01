@@ -198,6 +198,30 @@ func TestTheAddressOfAProxyIsReadAsCurlDoes(t *testing.T) {
 		"socks5h://localhost/?x=1": "socks5h://localhost:1080",
 		"socks5h://localhost#x":    "socks5h://localhost:1080",
 		"http://localhost/run":     "http://localhost:1080",
+		"socks://proxy.test":       "socks4://proxy.test:1080",
+		"socks4://proxy.test:9050": "socks4://proxy.test:9050",
+		"SOCKS4A://proxy.test":     "socks4a://proxy.test:1080",
+
+		"socks5h://localhost/run/sock":               "socks5h:///run/sock",
+		"socks5://LOCALHOST:1080/run/sock?x":         "socks5:///run/sock",
+		"socks://localhost/run/sock#x":               "socks4:///run/sock",
+		"socks4a://user:secret@localhost/run/so%2Fk": "socks4a://user:secret@/run/so/k",
+		"socks5h://localhost/run/100%":               "socks5h:///run/100%25",
+		"socks5h://proxy.test/run/sock":              "socks5h://proxy.test:1080",
+		"socks5h://localhost./run/sock":              "socks5h://localhost.:1080",
+		"socks5h://localhost/run/./none/../sock":     "socks5h:///run/sock",
+		"socks5h://localhost/../run//%2E/.%2e/sock":  "socks5h:///run/sock",
+		"socks5h://localhost/run/..sock/.%2e%2E/a.":  "socks5h:///run/..sock/.../a.",
+		"socks5h://localhost/run/sock/.":             "socks5h:///run/sock/",
+		"socks5h://localhost/run/..":                 "socks5h://localhost:1080",
+		"socks5h://localhost/run/a@b":                "socks5h:///run/a@b",
+		"socks4a://user:secret@LOCALHOST/run/a@b":    "socks4a://user:secret@/run/a@b",
+		"socks://localhost/run/sock?a@b":             "socks4:///run/sock",
+
+		"socks5h://@proxy.test":  "socks5h://:@proxy.test:1080",
+		"socks5://:@proxy.test":  "socks5://:@proxy.test:1080",
+		"socks4://@proxy.test":   "socks4://:@proxy.test:1080",
+		"socks5h://@localhost/s": "socks5h://:@/s",
 	} {
 		t.Run(value, func(t *testing.T) {
 			got, err := pick(t, "http://cache.example.org", "http_proxy="+value)
@@ -260,16 +284,15 @@ func TestAnUnusableProxyIsAnErrorThatKeepsTheValueToItself(t *testing.T) {
 		"http://user:sec/ret@proxy.test:3128":  "has an @ after a /, a ? or a #",
 		"http://user:sec?ret@proxy.test:3128":  "has an @ after a /, a ? or a #",
 		"http://user:3128#sec@proxy.test:3128": "has an @ after a /, a ? or a #",
+		"socks5h://proxy.test/run/a@b":         "has an @ after a /, a ? or a #",
+		"http://localhost/run/a@b":             "has an @ after a /, a ? or a #",
 		"http://user:sec%0Aret@proxy.test":     "holds a control character in its login",
 		"http://user%00:secret@proxy.test":     "holds a control character in its login",
-		"socks5h://user:secret@localhost/sock": "names a socket",
-		"socks5://LOCALHOST:1080/run/sock?x":   "names a socket",
+		"socks5h://user:secret@localhost/s%00": "names a socket with a control character in its path",
+		"socks4://user:secret@localhost/s%1Fk": "names a socket with a control character in its path",
 		"http://":                              "names no host",
 		"http://user:secret@:3128":             "names no host",
-		"ftp://user:secret@proxy.test:3128":    "has a scheme that is none of",
-		"socks://user:secret@proxy.test:1080":  "is a SOCKS4 proxy",
-		"socks4://user:secret@proxy.test:1080": "is a SOCKS4 proxy",
-		"socks4a://proxy.test":                 "is a SOCKS4 proxy",
+		"ftp://user:secret@proxy.test:3128":    "has a scheme that is none of http, https, socks, socks4, socks4a, socks5 and socks5h",
 	} {
 		t.Run(value, func(t *testing.T) {
 			got, err := pick(t, "https://cache.example.org", "HTTPS_PROXY="+value)

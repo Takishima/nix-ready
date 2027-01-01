@@ -206,13 +206,13 @@ func TestCheckLogsNothingThatACacheSendsUnasked(t *testing.T) {
 }
 
 func TestCheckExitsWithTwoWhenTheProxyCannotBeUsed(t *testing.T) {
-	nix := standIn{storeDir: "/nix/store", environment: map[string]string{"HTTPS_PROXY": "socks4://user:secret@proxy.example.org"}}
+	nix := standIn{storeDir: "/nix/store", environment: map[string]string{"HTTPS_PROXY": "ftp://user:secret@proxy.example.org"}}
 
 	code, stdout, stderr := invoke(t, nix, "", "check", "--cache", "https://cache.example.org", "/nix/store/"+app)
 
 	wantOutcome(t, code, stdout, stderr, 2,
-		"unknown /nix/store/"+app+`: Get "https://cache.example.org/nix-cache-info": the proxy in HTTPS_PROXY is a SOCKS4 proxy, `+
-			"which nix-ready cannot use: it can use http, https, socks5 and socks5h\n",
+		"unknown /nix/store/"+app+`: Get "https://cache.example.org/nix-cache-info": the proxy in HTTPS_PROXY has a scheme that is `+
+			"none of http, https, socks, socks4, socks4a, socks5 and socks5h\n",
 		"nix-ready: 1 path could not be looked up\n")
 }
 
