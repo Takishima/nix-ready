@@ -338,6 +338,21 @@ func TestDialSOCKSAsksForTheIPv4AddressWhenTheProxyCannotReachTheIPv6One(t *test
 	}
 }
 
+func TestDialSOCKSTakesANameUnderLocalhostAsThisMachine(t *testing.T) {
+	fake := startSOCKS(t, "tcp", []string{opened4 + fromTheCache})
+	_, port, _ := net.SplitHostPort(fake.address)
+
+	conn, err := DialSOCKS(soon(t), &url.URL{Scheme: "socks4", Host: "proxy.localhost:" + port}, "cache.localhost.:80")
+
+	if err != nil {
+		t.Fatalf("DialSOCKS gave the error %v", err)
+	}
+	conn.Close()
+	if got, want := fake.sent(), [][]string{{"\x04\x01\x00\x50\x7f\x00\x00\x01\x00"}}; !reflect.DeepEqual(got, want) {
+		t.Errorf("the proxy got %q, want %q", got, want)
+	}
+}
+
 func TestDialSOCKSAsksForNoIPv6AddressOnAMachineThatOpensNoIPv6Socket(t *testing.T) {
 	lookingUp(t, false, map[string][]string{"both.test": {"2001:db8::7", "192.0.2.7"}, "six.test": {"2001:db8::7"}})
 

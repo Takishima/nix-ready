@@ -15,6 +15,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/Takishima/nix-ready/internal/host"
 )
 
 const (
@@ -53,7 +55,7 @@ var (
 	longAgo = time.Unix(1, 0)
 
 	// lookUp and opensIPv6Sockets are replaced in tests.
-	lookUp           = net.DefaultResolver.LookupNetIP
+	lookUp           = host.LookUp
 	opensIPv6Sockets = sync.OnceValue(func() bool {
 		socket, err := syscall.Socket(syscall.AF_INET6, syscall.SOCK_DGRAM, 0)
 		if err == nil {
@@ -142,8 +144,7 @@ func dialOnce(ctx context.Context, through *url.URL, to destination, port uint16
 	if through.Path != "" {
 		network, address = "unix", through.Path
 	}
-	var dialer net.Dialer
-	conn, err := dialer.DialContext(ctx, network, address)
+	conn, err := host.Dial(ctx, network, address)
 	if err != nil {
 		return nil, err
 	}

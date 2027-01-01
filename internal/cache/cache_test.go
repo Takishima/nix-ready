@@ -925,6 +925,37 @@ func TestTheHostOfACacheIsReadAsCurlDoes(t *testing.T) {
 	}
 }
 
+func TestACacheUnderLocalhostIsAskedAtThisMachine(t *testing.T) {
+	server := fakeCache(t, respond(200, helloNarinfo))
+	_, port, _ := net.SplitHostPort(server.Listener.Addr().String())
+	client, _ := clientWithoutWaits("")
+
+	_, found, err := open(t, client, "http://cache.localhost.:"+port).Lookup(t.Context(), storePath(t, baseName))
+
+	if !found || err != nil {
+		t.Errorf("Lookup gave found %v and the error %v", found, err)
+	}
+}
+
+func TestAnHTTPSCacheIsAskedOverHTTP2(t *testing.T) {
+	protocols := make(chan string, 1)
+	secure := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		protocols <- r.Proto
+		io.WriteString(w, storeDirLine)
+	}))
+	secure.EnableHTTP2 = true
+	secure.StartTLS()
+	t.Cleanup(secure.Close)
+	client, _ := clientWithoutWaits("")
+	client.transport.TLSClientConfig = secure.Client().Transport.(*http.Transport).TLSClientConfig
+
+	open(t, client, secure.URL)
+
+	if got := <-protocols; got != "HTTP/2.0" {
+		t.Errorf("Open asked over %s, want HTTP/2.0", got)
+	}
+}
+
 // hosts answers for every host of a redirect test: it sends a request for the narinfo on to
 // target, a request for /signed on to second.example, and records what else arrives.
 type hosts struct {

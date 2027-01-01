@@ -1,15 +1,19 @@
-// Package host reads the host of an address as curl does, which reads it for Nix:
-// https://github.com/curl/curl/blob/curl-8_24_0/lib/urlapi.c
+// Package host reads a host, and finds this machine under localhost, as curl does for Nix,
+// in urlapi.c and vdns/hostip.c: https://github.com/curl/curl/tree/curl-8_24_0/lib
 package host
 
 import (
+	"context"
 	"encoding/binary"
 	"errors"
+	"net"
 	"net/netip"
 	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 )
 
 var (
@@ -19,6 +23,8 @@ var (
 
 	errUnreadable = errors.New("the host cannot be read")
 )
+
+const fallbackDelay = 300 * time.Millisecond
 
 // ParseAddress is url.Parse, except that it decodes an escape in the host and takes an IPv4
 // address of one to four numbers, each decimal, octal or hexadecimal.
@@ -86,4 +92,77 @@ func ipv4(host string) (netip.Addr, bool) {
 	var bytes [4]byte
 	binary.BigEndian.PutUint32(bytes[:], address)
 	return netip.AddrFrom4(bytes), true
+}
+
+// LookUp is net.Resolver.LookupNetIP, except that it asks no resolver for localhost or a name
+// under it: for curl, such a name is this machine, whatever a resolver says.
+func LookUp(ctx context.Context, network, name string) ([]netip.Addr, error) {
+	if !namesThisMachine(name) {
+		return net.DefaultResolver.LookupNetIP(ctx, network, name)
+	}
+	ipv6, ipv4 := netip.IPv6Loopback(), netip.AddrFrom4([4]byte{127, 0, 0, 1})
+	switch network {
+	case "ip4":
+		return []netip.Addr{ipv4}, nil
+	case "ip6":
+		return []netip.Addr{ipv6}, nil
+	}
+	return []netip.Addr{ipv6, ipv4}, nil
+}
+
+// Dial is net.Dialer.DialContext, except that it finds a name over TCP as LookUp does.
+func Dial(ctx context.Context, network, address string) (net.Conn, error) {
+	var dialer net.Dialer
+	if name, port, err := net.SplitHostPort(address); err == nil && network == "tcp" && namesThisMachine(name) {
+		return dialThisMachine(ctx, port, dialer.DialContext)
+	}
+	return dialer.DialContext(ctx, network, address)
+}
+
+type dialFunc func(ctx context.Context, network, address string) (net.Conn, error)
+
+// dialThisMachine dials ::1, and 127.0.0.1 beside it once ::1 failed or took fallbackDelay:
+// that is how Go's dialer reaches a name with both kinds of address.
+func dialThisMachine(ctx context.Context, port string, dial dialFunc) (net.Conn, error) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	type dialed struct {
+		conn net.Conn
+		err  error
+	}
+	results, returned := make(chan dialed), make(chan struct{})
+	defer close(returned)
+	try := func(loopback string) {
+		conn, err := dial(ctx, "tcp", net.JoinHostPort(loopback, port))
+		select {
+		case results <- dialed{conn, err}:
+		case <-returned:
+			if err == nil {
+				conn.Close()
+			}
+		}
+	}
+	tryIPv4 := sync.OnceFunc(func() { go try("127.0.0.1") })
+	go try("::1")
+	fallback := time.NewTimer(fallbackDelay)
+	defer fallback.Stop()
+	var err error
+	for waiting := 2; waiting > 0; {
+		select {
+		case <-fallback.C:
+			tryIPv4()
+		case result := <-results:
+			if result.err == nil {
+				return result.conn, nil
+			}
+			waiting, err = waiting-1, result.err
+			tryIPv4()
+		}
+	}
+	return nil, err
+}
+
+func namesThisMachine(name string) bool {
+	lower := strings.ToLower(strings.TrimSuffix(name, "."))
+	return lower == "localhost" || strings.HasSuffix(lower, ".localhost")
 }
