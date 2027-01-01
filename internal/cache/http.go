@@ -30,6 +30,13 @@ var (
 
 type transient struct{ error }
 
+type chosenProxy struct{}
+
+func proxyOf(ctx context.Context) *url.URL {
+	through, _ := ctx.Value(chosenProxy{}).(*url.URL)
+	return through
+}
+
 type tunnelRefused int
 
 func (status tunnelRefused) Error() string {
@@ -103,9 +110,8 @@ func (c *Client) follow(ctx context.Context, first *url.URL) (*http.Response, er
 		// Naming the encodings keeps Go from undoing gzip itself.
 		request.Header.Set("Accept-Encoding", acceptedEncodings)
 		c.authorize(request, first)
-		response, err := c.transport.RoundTrip(request)
+		response, err := c.ask(request)
 		if err != nil {
-			err = c.namingTheProxy(address, inOwnWords(err))
 			if redirects > 0 {
 				err = fmt.Errorf("after a redirect: %w", err)
 			}
@@ -130,11 +136,19 @@ func (c *Client) follow(ctx context.Context, first *url.URL) (*http.Response, er
 	}
 }
 
-func (c *Client) namingTheProxy(address *url.URL, err error) error {
-	if through, _ := c.proxies.For(address); through != nil {
-		return &url.Error{Op: "through the proxy", URL: through.Host, Err: err}
+func (c *Client) ask(request *http.Request) (*http.Response, error) {
+	through, err := c.proxies.For(request.URL)
+	if err != nil {
+		return nil, err
 	}
-	return err
+	response, err := c.transport.RoundTrip(request.WithContext(context.WithValue(request.Context(), chosenProxy{}, through)))
+	switch {
+	case err == nil:
+		return response, nil
+	case through == nil:
+		return nil, inOwnWords(err)
+	}
+	return nil, &url.Error{Op: "through the proxy", URL: through.Host, Err: inOwnWords(err)}
 }
 
 // authorize gives a request the login of its own host, as curl does, also after a redirect.

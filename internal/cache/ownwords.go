@@ -8,8 +8,6 @@ import (
 	"io"
 	"net"
 	"syscall"
-
-	"github.com/Takishima/nix-ready/internal/proxy"
 )
 
 var (
@@ -28,7 +26,6 @@ var (
 // Go's own error may quote what the cache or the proxy sent.
 func inOwnWords(err error) error {
 	var (
-		unusable    *proxy.VariableError
 		refused     tunnelRefused
 		timeout     interface{ Timeout() bool }
 		step        *net.OpError
@@ -42,8 +39,6 @@ func inOwnWords(err error) error {
 		return context.Canceled
 	case errors.Is(err, errTooLarge):
 		return errTooLarge
-	case errors.As(err, &unusable):
-		return unusable
 	case errors.As(err, &refused):
 		return refused
 	case errors.Is(err, context.DeadlineExceeded):
