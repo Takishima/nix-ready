@@ -267,9 +267,9 @@ func TestACacheThatFails(t *testing.T) {
 		unknown         []string
 		failingWasAsked []string
 	}{
-		{name: "before a cache that holds the path", failingIsFirst: true, otherHoldsLib: true, failingWasAsked: []string{app, lib}},
+		{name: "before a cache that holds the path", failingIsFirst: true, otherHoldsLib: true, failingWasAsked: []string{app}},
 		{name: "after a cache that holds the path", otherHoldsLib: true},
-		{name: "before a cache that lacks the path", failingIsFirst: true, unknown: []string{lib}, failingWasAsked: []string{app, lib}},
+		{name: "before a cache that lacks the path", failingIsFirst: true, unknown: []string{lib}, failingWasAsked: []string{app}},
 		{name: "after a cache that lacks the path", unknown: []string{lib}, failingWasAsked: []string{lib}},
 	}
 	for _, tt := range tests {
@@ -302,10 +302,18 @@ func TestACacheThatFails(t *testing.T) {
 	}
 }
 
+// A narinfo that cannot be read is an error about one file: the cache is asked again at once.
 func TestAnErrorIsNotRemembered(t *testing.T) {
 	first, second := newFakeCache(t), newFakeCache(t)
-	first.hold(app)
-	first.refuses, second.refuses = true, true
+	unreadable := func(fake *fakeCache, baseNames ...string) {
+		fake.set(func() {
+			for _, baseName := range baseNames {
+				fake.files[narinfoFile(baseName)] = "unreadable"
+			}
+		})
+	}
+	unreadable(first, app, lib)
+	unreadable(second, app, lib)
 	walker := newWalker(t, false, []string{app, lib}, first, second)
 
 	result := walk(t, walker, nil, []string{app, lib})
@@ -317,10 +325,11 @@ func TestAnErrorIsNotRemembered(t *testing.T) {
 		}
 	}
 
-	first.set(func() { first.refuses = false })
+	first.hold(app)
+	first.set(func() { delete(first.files, narinfoFile(lib)) })
 	walk(t, walker, nil, []string{lib})
 
-	second.set(func() { second.refuses = false })
+	second.set(func() { delete(second.files, narinfoFile(lib)) })
 	walk(t, walker, []string{lib}, nil)
 }
 
