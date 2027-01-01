@@ -11,6 +11,7 @@ import (
 	"github.com/Takishima/nix-ready/internal/input"
 	"github.com/Takishima/nix-ready/internal/proxy"
 	"github.com/Takishima/nix-ready/internal/storepath"
+	"github.com/Takishima/nix-ready/internal/trust"
 )
 
 type Request struct {
@@ -72,7 +73,7 @@ func newLooker(request Request) (*looker, error) {
 		return nil, errors.New("no cache to ask")
 	}
 
-	client := cache.NewClient(dir, request.NetrcFile, request.Proxies)
+	client := cache.NewClient(dir, request.NetrcFile, request.Proxies, trust.Policy{AcceptUnsigned: true})
 	onPurpose := make(map[string]bool, len(mayBeMissing))
 	for _, path := range mayBeMissing {
 		onPurpose[path.BaseName()] = true

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -27,6 +28,7 @@ import (
 
 	"github.com/Takishima/nix-ready/internal/proxy"
 	"github.com/Takishima/nix-ready/internal/storepath"
+	"github.com/Takishima/nix-ready/internal/trust"
 )
 
 const (
@@ -136,7 +138,7 @@ func zstdFrame(content string, windowLog int) string {
 }
 
 func clientWithoutWaits(netrcFile string) (*Client, *[]time.Duration) {
-	return withoutWaits(NewClient("/nix/store", netrcFile, proxy.Variables{}))
+	return withoutWaits(NewClient("/nix/store", netrcFile, proxy.Variables{}, trust.Policy{}))
 }
 
 func withoutWaits(client *Client) (*Client, *[]time.Duration) {
@@ -401,6 +403,103 @@ func TestOpenReadsThePriority(t *testing.T) {
 	}
 }
 
+func TestOpenReadsWhetherTheCacheIsTrusted(t *testing.T) {
+	tests := []struct {
+		query   string
+		trusted bool
+		failure string
+	}{
+		{query: ""},
+		{query: "?trusted=true", trusted: true},
+		{query: "?trusted=yes", trusted: true},
+		{query: "?trusted=1", trusted: true},
+		{query: "?priority=5&trusted=1", trusted: true},
+		{query: "?trusted=false"},
+		{query: "?trusted=no"},
+		{query: "?trusted=0"},
+		{query: "?Trusted=1"},
+		{query: "?trusted=1&trusted=0", trusted: true},
+		{query: "?trusted=0&trusted=1"},
+		{query: "?trusted=TRUE", failure: `the setting trusted="TRUE" in the address is none of true, yes, 1, false, no and 0`},
+		{query: "?trusted=", failure: `the setting trusted="" in the address is none of true, yes, 1, false, no and 0`},
+		{query: "?trusted"},
+		{query: "?trusted&trusted=1", trusted: true},
+		{query: "?%74rusted=%31", trusted: true},
+		{query: "?x=1;trusted=1"},
+		{query: "?trusted=true;x=1", failure: `the setting trusted="true;x=1" in the address is none of true, yes, 1, false, no and 0`},
+		{query: "?trusted=+1", failure: `the setting trusted="+1" in the address is none of true, yes, 1, false, no and 0`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.query, func(t *testing.T) {
+			server := fakeCache(t, respond(200, helloNarinfo))
+			client, _ := clientWithoutWaits("")
+
+			cache, err := client.Open(t.Context(), server.URL+tt.query)
+
+			if tt.failure != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.failure) || !strings.Contains(err.Error(), server.URL) || !WillNotPass(err) {
+					t.Fatalf("Open gave the error %v, want one that will not pass and names %q and the cache", err, tt.failure)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Open gave the error %v", err)
+			}
+			info, found, err := cache.Lookup(t.Context(), storePath(t, baseName))
+			if !found || err != nil {
+				t.Fatalf("Lookup found the narinfo: %t, with the error %v", found, err)
+			}
+			if accepted, err := cache.Accepts(info); accepted != tt.trusted || err != nil {
+				t.Errorf("the cache accepts a path without a signature: %t, with the error %v, want %t", accepted, err, tt.trusted)
+			}
+		})
+	}
+}
+
+func TestAcceptsFollowsThePolicyOfTheClient(t *testing.T) {
+	// The path does not come from this content address, and has no reference.
+	const claimsAnAddress = helloNarinfo + "CA: fixed:r:sha256:0hk5p0nnk6ma30l7d8c91gj2az9db0nw5yxzj4g7y8bi4ar916b6\n"
+	server := fakeCache(t, respond(200, claimsAnAddress))
+	lookup := func(policy trust.Policy) (bool, error) {
+		cache := open(t, NewClient("/nix/store", "", proxy.Variables{}, policy), server.URL)
+		info, found, err := cache.Lookup(t.Context(), storePath(t, baseName))
+		if !found || err != nil {
+			t.Fatalf("Lookup found the narinfo: %t, with the error %v", found, err)
+		}
+		return cache.Accepts(info)
+	}
+
+	if accepted, err := lookup(trust.Policy{}); accepted || err != nil {
+		t.Errorf("with signatures required: Accepts = %t, %v, want false", accepted, err)
+	}
+	accepted, err := lookup(trust.Policy{AcceptUnsigned: true})
+	want := narinfoFile + " in " + server.URL + ": the content address gives another store path"
+	if accepted || err == nil || err.Error() != want || !WillNotPass(err) || !trust.StopsNix(err) {
+		t.Errorf("with no signature required: Accepts = %t, %v, want the error %q, which will not pass and stops Nix", accepted, err, want)
+	}
+}
+
+// The narinfo may get a signature by a known key, and another cache may get the path.
+func TestASignatureThatAKeyFileOutOfReachMayCoverIsAnErrorThatMayPass(t *testing.T) {
+	server := fakeCache(t, respond(200, helloNarinfo+"Sig: other-1:AAAA\n"))
+	refused := func(file string) ([]byte, error) {
+		return nil, &fs.PathError{Op: "open", Path: file, Err: fs.ErrPermission}
+	}
+	policy := trust.Policy{Keys: trust.NewKeys(nil, []string{"/etc/nix/key.sec"}, refused)}
+	cache := open(t, NewClient("/nix/store", "", proxy.Variables{}, policy), server.URL)
+	info, found, err := cache.Lookup(t.Context(), storePath(t, baseName))
+	if !found || err != nil {
+		t.Fatalf("Lookup found the narinfo: %t, with the error %v", found, err)
+	}
+
+	accepted, err := cache.Accepts(info)
+
+	want := narinfoFile + " in " + server.URL + `: the key "other-1" signed it, and the secret key file /etc/nix/key.sec, which may hold that key, cannot be read`
+	if accepted || err == nil || err.Error() != want || WillNotPass(err) || trust.StopsNix(err) {
+		t.Errorf("Accepts = %t, %v, want the error %q, which may pass and does not stop Nix", accepted, err, want)
+	}
+}
+
 func TestOpenAsksBelowThePathOfTheAddress(t *testing.T) {
 	for _, suffix := range []string{"/prefix", "/prefix/", "/prefix?priority=5", "/prefix?"} {
 		t.Run(suffix, func(t *testing.T) {
@@ -541,7 +640,7 @@ func TestFolderCache(t *testing.T) {
 
 func TestClientWithAnotherStoreDirectory(t *testing.T) {
 	const inNixStore, inOtherStore = "0000000000000000000000000000000n", "0000000000000000000000000000000s"
-	client := NewClient("/gnu/store", "", proxy.Variables{})
+	client := NewClient("/gnu/store", "", proxy.Variables{}, trust.Policy{})
 	folder, forNixStore := t.TempDir(), t.TempDir()
 	writeFile(t, folder, cacheInfoFile, "StoreDir: /gnu/store\n")
 	writeFile(t, folder, inOtherStore+".narinfo", "StorePath: /gnu/store/"+inOtherStore+"-hello-2.12.1\n"+narinfoRest)
@@ -849,7 +948,7 @@ func TestLookupStopsWhenCancelledBetweenAttempts(t *testing.T) {
 		requests.Add(1)
 		w.WriteHeader(http.StatusServiceUnavailable)
 	})
-	client := NewClient("/nix/store", "", proxy.Variables{})
+	client := NewClient("/nix/store", "", proxy.Variables{}, trust.Policy{})
 	var stopped error
 	client.sleep = func(ctx context.Context, delay time.Duration) error {
 		cancel()
