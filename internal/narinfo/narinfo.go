@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/Takishima/nix-ready/internal/nixhash"
 	"github.com/Takishima/nix-ready/internal/storepath"
 	"github.com/Takishima/nix-ready/internal/untrusted"
 )
@@ -20,8 +21,12 @@ type Info struct {
 	StorePath storepath.Path
 	// URL is the address of the NAR file as written: relative to the cache, or absolute.
 	URL        string
+	NarHash    nixhash.Hash
+	NarSize    uint64
 	References []storepath.Path
 	Signatures []Signature
+	// CA is nil for a path that claims no content address.
+	CA *ContentAddress
 }
 
 type Signature struct {
@@ -29,20 +34,32 @@ type Signature struct {
 	Bytes   []byte
 }
 
-const base64Alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+type ContentAddress struct {
+	Method Method
+	Hash   nixhash.Hash
+}
+
+// Method says what a content address hashes.
+type Method int
+
+const (
+	// Text is for a file that the evaluator writes, such as a derivation.
+	Text Method = iota + 1
+	// Flat is for the bytes of one file, and NixArchive for the NAR of a path.
+	Flat
+	NixArchive
+)
 
 // The names in compression-algo.hh, at that commit.
 var compressionMethods = []string{
 	"none", "br", "bzip2", "compress", "grzip", "gzip", "lrzip", "lz4", "lzip", "lzma", "lzop", "xz", "zstd",
 }
 
-// Parse accepts and refuses what Nix does, with one exception: it does not read
-// the hashes in NarHash, FileHash and CA, so a malformed one passes.
+// Parse accepts and refuses what Nix does.
 func Parse(storeDir storepath.Dir, text string) (Info, error) {
 	var (
-		info                                           Info
-		haveStorePath, haveNarHash, haveContentAddress bool
-		narSize                                        uint64
+		info                       Info
+		haveStorePath, haveNarHash bool
 	)
 	line := 1
 	for rest := text; rest != ""; {
@@ -68,12 +85,15 @@ func Parse(storeDir storepath.Dir, text string) (Info, error) {
 			if value != "" && !slices.Contains(compressionMethods, value) {
 				err = fmt.Errorf("%s is not a compression method that Nix knows", untrusted.Quote(value))
 			}
+		case "FileHash":
+			_, err = nixhash.Parse(value)
 		case "FileSize":
 			_, err = parseSize(value)
 		case "NarHash":
+			info.NarHash, err = nixhash.Parse(value)
 			haveNarHash = true
 		case "NarSize":
-			narSize, err = parseSize(value)
+			info.NarSize, err = parseSize(value)
 		case "References":
 			if len(info.References) > 0 {
 				err = errors.New("an earlier References line already names a path")
@@ -89,10 +109,11 @@ func Parse(storeDir storepath.Dir, text string) (Info, error) {
 			signature, err = parseSignature(value)
 			info.Signatures = append(info.Signatures, signature)
 		case "CA":
-			if haveContentAddress {
+			if info.CA != nil {
 				err = errors.New("an earlier CA line already holds a content address")
+			} else if value != "" {
+				info.CA, err = parseContentAddress(value)
 			}
-			haveContentAddress = value != ""
 		}
 		if err != nil {
 			return Info{}, fmt.Errorf("line %d: %s: %w", line, name, withShortQuote(err))
@@ -109,7 +130,7 @@ func Parse(storeDir storepath.Dir, text string) (Info, error) {
 		return Info{}, errors.New("NarHash is missing")
 	case info.URL == "":
 		return Info{}, errors.New("URL is missing or empty")
-	case narSize == 0:
+	case info.NarSize == 0:
 		return Info{}, errors.New("NarSize is missing or zero")
 	}
 	// Nix holds the signatures as a set, by key name and then by bytes.
@@ -167,7 +188,7 @@ func parseSignature(value string) (Signature, error) {
 	case strings.ContainsFunc(keyName, isSpaceOrControl):
 		return Signature{}, fmt.Errorf("the key name %s contains a space or a control character", untrusted.Quote(keyName))
 	}
-	decoded, err := decodeBase64(encoded)
+	decoded, err := nixhash.DecodeBase64(encoded)
 	switch {
 	case err != nil:
 		return Signature{}, err
@@ -177,24 +198,34 @@ func parseSignature(value string) (Signature, error) {
 	return Signature{keyName, decoded}, nil
 }
 
-// decodeBase64 follows base64::decode in base-n.cc, at that commit: it stops at
-// the first "=" and drops the bits that do not fill a byte.
-func decodeBase64(encoded string) ([]byte, error) {
-	var decoded []byte
-	var buffer, bits uint
-	for i := 0; i < len(encoded) && encoded[i] != '='; i++ {
-		digit := strings.IndexByte(base64Alphabet, encoded[i])
-		if digit < 0 {
-			return nil, fmt.Errorf("%q is not a Base64 character", encoded[i:i+1])
+// parseContentAddress follows ContentAddress::parse in content-address.cc, at tag 2.36.1.
+func parseContentAddress(value string) (*ContentAddress, error) {
+	kind, rest, found := strings.Cut(value, ":")
+	var method Method
+	switch {
+	case !found:
+		return nil, errors.New(`no ":" ends the kind of content address`)
+	case kind == "text":
+		method = Text
+	case kind == "fixed" && strings.HasPrefix(rest, "git:"):
+		return nil, errors.New("the method git needs an experimental feature of Nix that is off by default")
+	case kind == "fixed":
+		method = Flat
+		if ofArchive, found := strings.CutPrefix(rest, "r:"); found {
+			method, rest = NixArchive, ofArchive
 		}
-		buffer = buffer<<6 | uint(digit)
-		bits += 6
-		if bits >= 8 {
-			bits -= 8
-			decoded = append(decoded, byte(buffer>>bits))
-		}
+	default:
+		return nil, fmt.Errorf("the kind %s is neither text nor fixed", untrusted.Quote(kind))
 	}
-	return decoded, nil
+	algorithm, digest, found := strings.Cut(rest, ":")
+	if !found {
+		return nil, errors.New(`no ":" separates a hash algorithm from a digest`)
+	}
+	hash, err := nixhash.ParseDigest(algorithm, digest)
+	if err != nil {
+		return nil, err
+	}
+	return &ContentAddress{method, hash}, nil
 }
 
 func compareSignatures(a, b Signature) int {
