@@ -7,9 +7,13 @@
   nix-fast-build-upstream,
 }:
 let
-  nix-fast-build-fixed = nix-fast-build-upstream.overrideAttrs (old: {
-    patches = old.patches or [ ] ++ [ ./nix-fast-build-fixed.patch ];
-  });
+  withPatch =
+    patch:
+    nix-fast-build-upstream.overrideAttrs (old: {
+      patches = old.patches or [ ] ++ [ patch ];
+    });
+  nix-fast-build-fixed = withPatch ./nix-fast-build-fixed.patch;
+  nix-fast-build-upload-filter = withPatch ./nix-fast-build-upload-filter.patch;
 
   # In software a slow builder needs more than the test driver's 10 rounds of 30 seconds.
   waitLongerForShell = _: prev: {
@@ -55,7 +59,12 @@ let
       };
 
       _module.args = {
-        inherit package nix-fast-build-upstream nix-fast-build-fixed;
+        inherit
+          package
+          nix-fast-build-upstream
+          nix-fast-build-fixed
+          nix-fast-build-upload-filter
+          ;
         jobs = ./harness/jobs.nix;
         # A binary cache inside the VM, empty until a test uploads to it.
         cache = "file:///var/lib/binary-cache";

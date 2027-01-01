@@ -1,0 +1,617 @@
+From 500de41d490dadcadadc5a43f9ea178d76590eba Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 1 Jan 2027 10:20:43 +0000
+Subject: [PATCH] upload: add --upload-filter to keep attributes out of caches
+
+Some attributes have to be built in CI but must not be published, e.g.
+packages whose license forbids redistribution. So far every built
+attribute went to every configured cache; the only way out was a second
+run without the cache flags, which splits the result file and the
+summary.
+
+nix-eval-jobs already supports --apply to call a Nix function on each
+derivation. --upload-filter hands it a predicate. Attributes for which
+it returns false are built as before, but nothing of theirs is pushed:
+neither locally valid outputs under --skip-cached, nor the outputs of a
+finished build, nor what their build builds under --push-build-closure.
+Each cache reports such an attribute as skipped (result file, junit
+<skipped/>, CI summary), the way --skip-unsupported does for
+evaluation.
+
+--apply has to return an attrset, so the predicate is wrapped. The
+wrapper also makes Nix reject a result that is not a boolean, which
+would otherwise count as "upload".
+
+This filters attributes, not store paths. Uploaders push runtime
+closures, so a filtered output still reaches the cache when an uploaded
+attribute depends on it. With --push-build-closure a built derivation
+goes with the attribute whose build ran it, so the same holds for what
+the build of an uploaded attribute builds. README and --help say so.
+
+Builds are deduplicated by derivation. The filter's answer is now part
+of that key: two attributes can share a derivation and get different
+answers, and the filtered one must not keep the other from its upload.
+---
+ README.md                        | 54 +++++++++++++++++++++++--
+ nix_fast_build/build.py          |  2 +
+ nix_fast_build/options.py        | 19 +++++++++
+ nix_fast_build/processes.py      |  7 ++++
+ nix_fast_build/report.py         | 13 ++++--
+ nix_fast_build/upload.py         | 20 ++++++++++
+ nix_fast_build/workers.py        | 27 +++++++++----
+ tests/fixtures/upload-filter.nix | 18 +++++++++
+ tests/test_cli.py                | 68 ++++++++++++++++++++++++++++++++
+ tests/test_github_integration.py | 27 +++++++++++++
+ tests/test_upload.py             | 22 +++++++++++
+ tests/test_workers.py            | 63 ++++++++++++++++++++++++++---
+ 12 files changed, 321 insertions(+), 19 deletions(-)
+ create mode 100644 tests/fixtures/upload-filter.nix
+
+diff --git a/README.md b/README.md
+index ea7a2f2..e8382cf 100644
+--- a/README.md
++++ b/README.md
+@@ -305,6 +305,41 @@ as it finishes, even while the toplevel attribute is still building:
+ $ nix-fast-build --attic-cache mic92 --push-build-closure
+ ```
+ 
++## Keeping attributes out of the caches
++
++Some build results should be built but not published, for example packages whose
++license does not allow redistribution. `--upload-filter` takes a Nix function
++that `nix-eval-jobs` applies to each derivation (`--apply`). Attributes for
++which it returns `false` are built as usual, but their outputs are not pushed to
++any of the configured caches:
++
++```console
++$ nix-fast-build --flake .#checks.x86_64-linux --cachix-cache mic92 \
++    --upload-filter 'drv: !(drv.meta.unfree or false)'
++```
++
++The function sees the derivation, not the name of the attribute, so it can
++decide by `drv.name`, by `meta` or by a marker of your own set through
++`passthru`. It has to return a boolean; anything else fails the evaluation of
++the attribute.
++
++A filtered attribute still gets an upload result for every cache, marked as
++skipped: `"skipped": true` in the json output, `<skipped/>` in junit and
++`(skipped)` in the CI job summary.
++
++**Note:** `--upload-filter` filters attributes, not store paths. Every uploader
++pushes the runtime closure of the paths it is given, so the outputs of a
++filtered attribute still end up in the cache if an attribute that is uploaded
++depends on them at runtime. Make sure the function returns `false` for those
++attributes as well.
++
++With `--push-build-closure`, a derivation built on the way is pushed or held
++back with the attribute whose build ran it. The build of a filtered attribute
++pushes nothing. So a derivation that a filtered and an uploaded attribute both
++need is pushed only if the build of the uploaded one ran it. In the same way, a
++filtered attribute that an uploaded one needs at build time is pushed if the
++build of the uploaded one ran it.
++
+ ## Machine-readable builds results
+ 
+ nix-fast-build supports both its own json format and junit:
+@@ -369,10 +404,10 @@ usage: nix-fast-build [-h] [--nix NIX] [--nix-eval-jobs NIX_EVAL_JOBS]
+                       [--celler-cache CELLER_CACHE]
+                       [--celler-ignore-upstream-cache-filter]
+                       [--push-build-closure] [--niks3-server NIKS3_SERVER]
+-                      [--skip-unsupported] [--no-nom] [--no-fold]
+-                      [--stall-timeout STALL_TIMEOUT] [--systems SYSTEMS]
+-                      [--retries RETRIES] [--no-link] [--out-link OUT_LINK]
+-                      [--store STORE] [--remote REMOTE]
++                      [--upload-filter NIX_FUNCTION] [--skip-unsupported]
++                      [--no-nom] [--no-fold] [--stall-timeout STALL_TIMEOUT]
++                      [--systems SYSTEMS] [--retries RETRIES] [--no-link]
++                      [--out-link OUT_LINK] [--store STORE] [--remote REMOTE]
+                       [--always-upload-source] [--no-download]
+                       [--skip-cached] [--copy-to COPY_TO] [--debug]
+                       [--eval-max-memory-size EVAL_MAX_MEMORY_SIZE]
+@@ -438,6 +473,17 @@ options:
+   --niks3-server NIKS3_SERVER
+                         Niks3 server URL to upload to (auth from
+                         ~/.config/niks3/auth-token or NIKS3_AUTH_TOKEN_FILE)
++  --upload-filter NIX_FUNCTION
++                        Nix function applied to each derivation (evaluated by
++                        nix-eval-jobs --apply). Attributes for which it
++                        returns false are built but not pushed to the
++                        configured caches (--copy-to/--cachix-cache/--attic-
++                        cache/--celler-cache/--niks3-server). Uploads include
++                        runtime closures, and with --push-build-closure
++                        whatever the build of an uploaded attribute built. So
++                        the outputs of a filtered attribute can still be
++                        pushed if an uploaded attribute depends on them.
++                        Example: 'drv: !(drv.meta.unfree or false)'
+   --skip-unsupported    Report attributes whose meta.platforms/badPlatforms
+                         exclude the evaluated system as skipped instead of
+                         failed
+diff --git a/nix_fast_build/build.py b/nix_fast_build/build.py
+index aabe5f0..bd78195 100644
+--- a/nix_fast_build/build.py
++++ b/nix_fast_build/build.py
+@@ -245,6 +245,8 @@ class Job:
+     attr: str
+     drv_path: str
+     outputs: dict[str, str]
++    # rejected by --upload-filter: built, but not pushed to any cache
++    skip_upload: bool = False
+ 
+ 
+ class StopTask:
+diff --git a/nix_fast_build/options.py b/nix_fast_build/options.py
+index 57dc81f..b2a5663 100644
+--- a/nix_fast_build/options.py
++++ b/nix_fast_build/options.py
+@@ -92,6 +92,8 @@ class Options:
+ 
+     niks3_server: str | None = None
+ 
++    upload_filter: str | None = None
++
+     _stop_event: asyncio.Event = field(
+         default_factory=asyncio.Event, init=False, repr=False
+     )
+@@ -329,6 +331,22 @@ def get_argument_parser() -> argparse.ArgumentParser:
+         help="Niks3 server URL to upload to (auth from ~/.config/niks3/auth-token or NIKS3_AUTH_TOKEN_FILE)",
+         default=None,
+     )
++    parser.add_argument(
++        "--upload-filter",
++        metavar="NIX_FUNCTION",
++        default=None,
++        help=(
++            "Nix function applied to each derivation (evaluated by "
++            "nix-eval-jobs --apply). Attributes for which it returns false are "
++            "built but not pushed to the configured caches (--copy-to/"
++            "--cachix-cache/--attic-cache/--celler-cache/--niks3-server). "
++            "Uploads include runtime closures, and with --push-build-closure "
++            "whatever the build of an uploaded attribute built. So the outputs "
++            "of a filtered attribute can still be pushed if an uploaded "
++            "attribute depends on them. "
++            "Example: 'drv: !(drv.meta.unfree or false)'"
++        ),
++    )
+     parser.add_argument(
+         "--skip-unsupported",
+         help="Report attributes whose meta.platforms/badPlatforms exclude the "
+@@ -687,6 +705,7 @@ async def parse_args(args: list[str]) -> Options:
+         celler_ignore_upstream_cache_filter=a.celler_ignore_upstream_cache_filter,
+         push_build_closure=a.push_build_closure,
+         niks3_server=a.niks3_server,
++        upload_filter=a.upload_filter,
+         store=a.store,
+         out_link=a.out_link,
+         stream_json_lines=a.stream_json_lines,
+diff --git a/nix_fast_build/processes.py b/nix_fast_build/processes.py
+index e3ee435..32ad390 100644
+--- a/nix_fast_build/processes.py
++++ b/nix_fast_build/processes.py
+@@ -136,6 +136,13 @@ async def nix_eval_jobs(
+         elif opts.select_expr is not None:
+             args.extend(["--select", opts.select_expr])
+         args.append(opts.expr_file)
++    if opts.upload_filter is not None:
++        # --apply has to return an attrset. `&& true` makes Nix fail the
++        # evaluation if the function returns anything but a boolean. The line
++        # break ends a comment that the function may end with.
++        args.extend(
++            ["--apply", f"drv: {{ upload = ({opts.upload_filter}\n) drv && true; }}"]
++        )
+     if opts.skip_cached:
+         args.append("--check-cache-status")
+     if opts.repair:
+diff --git a/nix_fast_build/report.py b/nix_fast_build/report.py
+index 2954c27..f48e2e1 100644
+--- a/nix_fast_build/report.py
++++ b/nix_fast_build/report.py
+@@ -161,12 +161,19 @@ def format_successful_results(
+         ResultType.NIKS3,
+     ]:
+         if result_type in success_results:
+-            count = len(success_results[result_type])
++            results = success_results[result_type]
++            skipped = sum(1 for result in results if result.skipped)
+             type_name = result_type.name.title()
++            summary = f"{type_name}: {len(results) - skipped} successful"
++            if skipped:
++                summary += f", {skipped} skipped"
+             lines.append("\n<details>")
+-            lines.append(f"<summary>{type_name}: {count} successful</summary>\n")
++            lines.append(f"<summary>{summary}</summary>\n")
+             lines.extend(
+-                [f"- {result.attr}" for result in success_results[result_type]]
++                [
++                    f"- {result.attr}" + (" (skipped)" if result.skipped else "")
++                    for result in results
++                ]
+             )
+             lines.append("</details>\n")
+ 
+diff --git a/nix_fast_build/upload.py b/nix_fast_build/upload.py
+index f34e2e7..774153e 100644
+--- a/nix_fast_build/upload.py
++++ b/nix_fast_build/upload.py
+@@ -25,6 +25,8 @@ class UploadItem:
+     paths: list[str]
+     # toplevel outputs always yield a Result, intermediates only on failure
+     final: bool = True
++    # rejected by --upload-filter: yields a skipped Result, nothing is pushed
++    skip: bool = False
+ 
+ 
+ UploadQueue = QueueWithContext[UploadItem | StopTask]
+@@ -234,13 +236,31 @@ async def run_upload_worker(
+ 
+             by_attr: dict[str, set[str]] = {}
+             final: set[str] = set()
++            skipped: set[str] = set()
+             for item in items:
++                if item.skip:
++                    skipped.add(item.attr)
++                    continue
+                 by_attr.setdefault(item.attr, set()).update(
+                     set(item.paths) - uploader.pushed
+                 )
+                 if item.final:
+                     final.add(item.attr)
+ 
++            for attr in sorted(skipped):
++                await result_queue.put(
++                    Result(
++                        result_type=uploader.result_type,
++                        attr=attr,
++                        success=True,
++                        duration=0.0,
++                        error="skipped by --upload-filter",
++                        skipped=True,
++                    )
++                )
++            if not by_attr:
++                continue
++
+             start = timeit.default_timer()
+             batch = set().union(*by_attr.values())
+             rc = await uploader.push(batch) if batch else 0
+diff --git a/nix_fast_build/workers.py b/nix_fast_build/workers.py
+index 61cac00..81b3d03 100644
+--- a/nix_fast_build/workers.py
++++ b/nix_fast_build/workers.py
+@@ -51,6 +51,8 @@ async def run_evaluation(
+         if cache_status is None and job.get("isCached", False):
+             cache_status = "cached"
+         outputs = _job_outputs(job)
++        # the answer of --upload-filter, if one was given
++        skip_upload = job.get("extraValue", {}).get("upload") is False
+         skipped = bool(error and opts.skip_unsupported and UNSUPPORTED_MARKER in error)
+         await result_queue.put(
+             Result(
+@@ -76,7 +78,9 @@ async def run_evaluation(
+             continue
+         if cache_status == "local":
+             for uq in upload_queues:
+-                uq.put_nowait(UploadItem(attr, list(outputs.values())))
++                uq.put_nowait(
++                    UploadItem(attr, list(outputs.values()), skip=skip_upload)
++                )
+             # already valid locally: build only if a result symlink is wanted
+             if opts.out_link is None:
+                 continue
+@@ -87,7 +91,7 @@ async def run_evaluation(
+         if not drv_path:
+             msg = f"nix-eval-jobs did not return a drvPath: {line.decode()}"
+             raise Error(msg)
+-        build_queue.put_nowait(Job(attr, drv_path, outputs))
++        build_queue.put_nowait(Job(attr, drv_path, outputs, skip_upload))
+     return await eval_proc.wait()
+ 
+ 
+@@ -101,7 +105,10 @@ async def run_builds(
+     opts: Options,
+     renderer: Renderer | None = None,
+ ) -> int:
+-    drv_paths: set[Any] = set()
++    # a derivation is built once for each answer of --upload-filter, so that
++    # a filtered attribute does not keep another one with the same derivation
++    # from its upload
++    seen: set[tuple[str, bool]] = set()
+ 
+     while True:
+         async with build_queue.get_context() as next_job:
+@@ -112,12 +119,12 @@ async def run_builds(
+                 logger.debug("fail-fast: skipping build of %s", next_job.attr)
+                 continue
+             job = next_job
+-            if job.drv_path in drv_paths:
++            if (job.drv_path, job.skip_upload) in seen:
+                 continue
+-            drv_paths.add(job.drv_path)
++            seen.add((job.drv_path, job.skip_upload))
+             build = Build(job.attr, job.drv_path, job.outputs)
+             on_built = None
+-            if opts.push_build_closure and upload_queues:
++            if opts.push_build_closure and upload_queues and not job.skip_upload:
+ 
+                 def on_built(drv: str, attr: str = job.attr) -> None:
+                     for uq in upload_queues:
+@@ -147,7 +154,13 @@ async def run_builds(
+                 continue
+             if job.outputs:
+                 for uq in upload_queues:
+-                    uq.put_nowait(UploadItem(job.attr, list(job.outputs.values())))
++                    uq.put_nowait(
++                        UploadItem(
++                            job.attr,
++                            list(job.outputs.values()),
++                            skip=job.skip_upload,
++                        )
++                    )
+             for bq in build_queues:
+                 bq.put_nowait(build)
+ 
+diff --git a/tests/fixtures/upload-filter.nix b/tests/fixtures/upload-filter.nix
+new file mode 100644
+index 0000000..0491a6c
+--- /dev/null
++++ b/tests/fixtures/upload-filter.nix
+@@ -0,0 +1,18 @@
++{
++  # makes the derivations new, so that a test run builds all of them
++  run ? "",
++}:
++let
++  flake = builtins.getFlake (toString ./../..);
++  pkgs = import flake.inputs.nixpkgs { };
++  mk = name: script: pkgs.runCommand name { inherit run; } script;
++  # built for `skipped`, but not referenced by its output
++  tool = mk "tool" "echo tool > $out";
++in
++rec {
++  kept = mk "kept" "echo kept > $out";
++  skipped = mk "skipped" "cat ${tool} > $out";
++  # filtered out as well, but in the runtime closure of `dependent`
++  dependency = mk "dependency" "echo dependency > $out";
++  dependent = mk "dependent" "echo ${dependency} > $out";
++}
+diff --git a/tests/test_cli.py b/tests/test_cli.py
+index 4d56522..0c9e05f 100644
+--- a/tests/test_cli.py
++++ b/tests/test_cli.py
+@@ -154,6 +154,74 @@ def test_select_expr() -> None:
+     assert rc == 0
+ 
+ 
++def test_upload_filter(tmp_path: Path) -> None:
++    """--upload-filter builds an attribute but keeps it out of the cache."""
++    result_file = tmp_path / "result.json"
++
++    def run(cache: Path, *args: str) -> tuple[set[str], dict[str, bool]]:
++        rc = cli(
++            [
++                "--file",
++                str(FIXTURES / "upload-filter.nix"),
++                "--argstr",
++                "run",
++                str(tmp_path),
++                "--option",
++                "builders",
++                "",
++                "--copy-to",
++                f"file://{cache}?compression=none",
++                "--upload-filter",
++                # a function may end in a comment
++                'drv: !(builtins.elem drv.name [ "skipped" "dependency" ]) # by name',
++                "--result-file",
++                str(result_file),
++                *args,
++            ]
++        )
++        assert rc == 0
++        results = json.loads(result_file.read_text())["results"]
++        cached = {
++            line.split("-", 1)[1]
++            for narinfo in cache.glob("*.narinfo")
++            for line in narinfo.read_text().splitlines()
++            if line.startswith("StorePath: ")
++        }
++        skipped = {
++            r["attr"]: r.get("skipped", False) for r in results if r["type"] == "UPLOAD"
++        }
++        return cached, skipped
++
++    expected = {"kept": False, "skipped": True, "dependency": True, "dependent": False}
++
++    # built outputs: --push-build-closure would also push the `tool` that only
++    # `skipped` needs. `dependency` is uploaded all the same, because it is in
++    # the runtime closure of `dependent`.
++    cached, skipped = run(tmp_path / "built", "--push-build-closure")
++    assert cached == {"kept", "dependent", "dependency"}
++    assert skipped == expected
++
++    # outputs that are already valid locally
++    cached, skipped = run(tmp_path / "local", "--skip-cached")
++    assert cached == {"kept", "dependent", "dependency"}
++    assert skipped == expected
++
++
++def test_upload_filter_must_return_a_boolean() -> None:
++    rc = cli(
++        [
++            "--file",
++            str(FIXTURES / "simple.nix"),
++            "--upload-filter",
++            'drv: "no"',
++            "--option",
++            "builders",
++            "",
++        ]
++    )
++    assert rc == 1
++
++
+ def test_expr_build() -> None:
+     """Non-flake mode: evaluate and build a simple Nix expression."""
+     rc = cli(
+diff --git a/tests/test_github_integration.py b/tests/test_github_integration.py
+index 323d5fc..4afc5da 100644
+--- a/tests/test_github_integration.py
++++ b/tests/test_github_integration.py
+@@ -145,3 +145,30 @@ def test_long_log_truncation() -> None:
+         )  # Should be present (line 50 onwards, first of last 100)
+         assert "log line 49" not in content  # Should be truncated
+         assert "log line 149" in content  # Last line should be present
++
++
++def test_summary_marks_skipped_uploads(tmp_path: Path) -> None:
++    summary_file = tmp_path / "summary.md"
++    results = [
++        Result(
++            result_type=ResultType.UPLOAD,
++            attr="package-a",
++            success=True,
++            duration=3.5,
++            error=None,
++        ),
++        Result(
++            result_type=ResultType.UPLOAD,
++            attr="package-b",
++            success=True,
++            duration=0.0,
++            error="skipped by --upload-filter",
++            skipped=True,
++        ),
++    ]
++
++    write_ci_summary(summary_file, results, rc=0)
++
++    content = summary_file.read_text()
++    assert "Upload: 1 successful, 1 skipped" in content
++    assert "- package-b (skipped)" in content
+diff --git a/tests/test_upload.py b/tests/test_upload.py
+index 317eabc..3853f82 100644
+--- a/tests/test_upload.py
++++ b/tests/test_upload.py
+@@ -141,6 +141,28 @@ def test_failed_batch_falls_back_per_attr() -> None:
+     assert up.pushed == {"/nix/store/a-out"}
+ 
+ 
++@pytest.mark.usefixtures("fake_path")
++def test_skipped_items_are_reported_but_not_pushed() -> None:
++    up = RecordingUploader("test", ResultType.ATTIC, Options())
++    results = run_worker(
++        up,
++        [
++            [
++                UploadItem("a", ["/nix/store/a-out"]),
++                UploadItem("b", ["/nix/store/b-out"], skip=True),
++            ],
++            # nothing left to push: no call at all
++            [UploadItem("b", ["/nix/store/b-out"], skip=True)],
++        ],
++    )
++    assert up.calls == [["/nix/store/a-out"]]
++    assert [(r.attr, r.success, r.as_dict().get("skipped")) for r in results] == [
++        ("b", True, True),
++        ("a", True, None),
++        ("b", True, True),
++    ]
++
++
+ def test_nix_command_forwards_options() -> None:
+     opts = Options(options=["--option", "plugin-files", "/plugins"])
+     cmd = opts.nix_command(["path-info", "/nix/store/a"])
+diff --git a/tests/test_workers.py b/tests/test_workers.py
+index 70766a0..4ccd8f9 100644
+--- a/tests/test_workers.py
++++ b/tests/test_workers.py
+@@ -1,11 +1,15 @@
+ import asyncio
+ import json
++from contextlib import AsyncExitStack
++from pathlib import Path
+ from typing import TYPE_CHECKING, Any
+ 
+-from nix_fast_build.build import JobQueue
++import pytest
++
++from nix_fast_build.build import Job, JobQueue, StopTask
+ from nix_fast_build.options import Options
+-from nix_fast_build.upload import UploadQueue
+-from nix_fast_build.workers import run_evaluation
++from nix_fast_build.upload import UploadItem, UploadQueue
++from nix_fast_build.workers import run_builds, run_evaluation
+ 
+ if TYPE_CHECKING:
+     from nix_fast_build.results import Result
+@@ -33,13 +37,13 @@ JOB = {
+ }
+ 
+ 
+-def _eval(opts: Options) -> tuple[JobQueue, UploadQueue]:
++def _eval(opts: Options, job: dict[str, Any] = JOB) -> tuple[JobQueue, UploadQueue]:
+     build_queue: JobQueue = JobQueue()
+     upload_queue: UploadQueue = UploadQueue()
+     result_queue: asyncio.Queue[Result | None] = asyncio.Queue()
+     asyncio.run(
+         run_evaluation(
+-            FakeEvalProc([JOB]),  # type: ignore[arg-type]
++            FakeEvalProc([job]),  # type: ignore[arg-type]
+             build_queue,
+             [upload_queue],
+             result_queue,
+@@ -117,3 +121,52 @@ def test_skip_unsupported_reports_skipped() -> None:
+     assert result.success
+     assert result.as_dict()["skipped"] is True
+     assert not opts.should_stop
++
++
++@pytest.mark.parametrize(
++    ("answer", "skip"), [(False, True), (True, False), (None, False)]
++)
++def test_upload_filter_answer_marks_upload_and_build(
++    answer: bool | None, skip: bool
++) -> None:
++    # None: no --upload-filter, nix-eval-jobs sends no extraValue
++    job = JOB if answer is None else {**JOB, "extraValue": {"upload": answer}}
++    build_queue, upload_queue = _eval(
++        Options(systems={"x86_64-linux"}, out_link="result"), job
++    )
++    item = upload_queue.get_nowait()
++    assert isinstance(item, UploadItem)
++    assert item.skip is skip
++    queued = build_queue.get_nowait()
++    assert isinstance(queued, Job)
++    assert queued.skip_upload is skip
++
++
++def test_filtered_attr_does_not_hide_another_with_the_same_drv(tmp_path: Path) -> None:
++    fake_nix = tmp_path / "nix"
++    fake_nix.write_text("#!/usr/bin/env bash\n")
++    fake_nix.chmod(0o755)
++    build_queue: JobQueue = JobQueue()
++    upload_queue: UploadQueue = UploadQueue()
++    drv, outputs = "/nix/store/aaa-foo.drv", {"out": "/nix/store/aaa-foo"}
++    for attr, skip in [("filtered", True), ("uploaded", False), ("alias", False)]:
++        build_queue.put_nowait(Job(attr, drv, outputs, skip))
++    build_queue.put_nowait(StopTask())
++
++    async def go() -> None:
++        async with AsyncExitStack() as stack:
++            await run_builds(
++                stack,
++                build_queue,
++                [upload_queue],
++                [],
++                asyncio.Queue(),
++                opts=Options(nix_bin=[str(fake_nix)], build_gcroot_dir=tmp_path),
++            )
++
++    asyncio.run(go())
++    items = [upload_queue.get_nowait() for _ in range(upload_queue.qsize())]
++    assert [(i.attr, i.skip) for i in items if isinstance(i, UploadItem)] == [
++        ("filtered", True),
++        ("uploaded", False),
++    ]
+-- 
+2.43.0
+
