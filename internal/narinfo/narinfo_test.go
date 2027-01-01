@@ -216,6 +216,120 @@ func TestParse(t *testing.T) {
 	}
 }
 
+func TestParseReadsTheHashesOfTheSamples(t *testing.T) {
+	tests := []struct {
+		file    string
+		narHash string
+		narSize uint64
+		ca      string
+	}{
+		{
+			file:    "cache.nixos.org/x52lzqsw0akbghagjdk7w9q89ydjdy3j.narinfo",
+			narHash: "sha256:0hk5p0nnk6ma30l7d8c91gj2az9db0nw5yxzj4g7y8bi4ar916b6",
+			narSize: 279592,
+		},
+		{
+			file:    "cache.nixos.org/wj7phsmi7ncidl8k00p489krqss7n9sd.narinfo",
+			narHash: "sha256:0fsxp2bgcinx2wmqw6w5x82j2bmsvl87ls3szxvffn4f5za9ipyi",
+			narSize: 1189320,
+			ca:      "flat sha256:183a6rxnhixiyykd7qis0y9g9cfqhpkk872a245y3zl28can0pqd",
+		},
+		{
+			file:    "nix-ready.cachix.org/qqjyalxw4crdyw98iajh9927wwv2lpz1.narinfo",
+			narHash: "sha256:1ap6fnwp64phrj1pqbjxa9zya6zbm5ismmsn8mdsqh6rklddyfpa",
+			narSize: 1593912,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.file, func(t *testing.T) {
+			text, err := os.ReadFile("testdata/" + tt.file)
+			if err != nil {
+				t.Fatal(err)
+			}
+			info, err := Parse(nixStore, string(text))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := info.NarHash.Nix32(); got != tt.narHash || info.NarSize != tt.narSize {
+				t.Errorf("got the NAR hash %s and the NAR size %d, want %s and %d", got, info.NarSize, tt.narHash, tt.narSize)
+			}
+			if got := describeContentAddress(info.CA); got != tt.ca {
+				t.Errorf("got the content address %q, want %q", got, tt.ca)
+			}
+		})
+	}
+}
+
+func describeContentAddress(address *ContentAddress) string {
+	if address == nil {
+		return ""
+	}
+	method := map[Method]string{Text: "text", Flat: "flat", NixArchive: "archive"}[address.Method]
+	return method + " " + address.Hash.Nix32()
+}
+
+func TestParseReadsAHashInEachFormOfNix(t *testing.T) {
+	const (
+		nix32  = "0hk5p0nnk6ma30l7d8c91gj2az9db0nw5yxzj4g7y8bi4ar916b6"
+		base16 = "669990b22271217f1e91bffbc22d582d7d25e40b89a1762818aa9a692db86542"
+		base64 = "ZpmQsiJxIX8ekb/7wi1YLX0l5AuJoXYoGKqaaS24ZUI="
+		md5    = "3a7vr259bsh97p6agg7rzyzkwz"
+	)
+	replace := func(with string) string {
+		return strings.Replace(required, narHashLine, with, 1)
+	}
+	tests := []struct {
+		name    string
+		text    string
+		narHash string
+		ca      string
+		wantErr string
+	}{
+		{name: "NarHash in Nix's base 32", text: required, narHash: "sha256:" + nix32},
+		{name: "NarHash in base 16", text: replace("NarHash: sha256:" + base16 + "\n"), narHash: "sha256:" + nix32},
+		{name: "NarHash in Base64", text: replace("NarHash: sha256:" + base64 + "\n"), narHash: "sha256:" + nix32},
+		{name: "NarHash in the SRI form", text: replace("NarHash: sha256-" + base64 + "\n"), narHash: "sha256:" + nix32},
+		{name: "NarHash of another algorithm", text: replace("NarHash: md5:" + md5 + "\n"), narHash: "md5:" + md5},
+		{name: "second NarHash replaces the first", text: replace("NarHash: md5:"+md5+"\n") + narHashLine, narHash: "sha256:" + nix32},
+		{name: "damaged NarHash", text: replace("NarHash: sha256:" + nix32[1:] + "\n"), wantErr: `line 3: NarHash: "` + nix32[1:] + `" is not a sha256 digest of 32 bytes in base 16, Nix's base 32 or Base64`},
+		{name: "damaged NarHash before a good one", text: replace("NarHash: sha256:\n") + narHashLine, wantErr: `line 3: NarHash: "" is not a sha256 digest of 32 bytes in base 16, Nix's base 32 or Base64`},
+		{name: "empty NarHash", text: replace("NarHash: \n"), wantErr: `line 3: NarHash: the hash "" names no algorithm`},
+		{name: "NarHash of an unknown algorithm", text: replace("NarHash: sha3:" + nix32 + "\n"), wantErr: `line 3: NarHash: "sha3" is none of the hash algorithms md5, sha1, sha256 and sha512`},
+
+		{name: "FileHash", text: required + "FileHash: sha256:" + base16 + "\n", narHash: "sha256:" + nix32},
+		{name: "damaged FileHash", text: required + "FileHash: sha256:zzz\n", wantErr: `line 5: FileHash: "zzz" is not a sha256 digest of 32 bytes in base 16, Nix's base 32 or Base64`},
+		{name: "empty FileHash", text: required + "FileHash: \n", wantErr: `line 5: FileHash: the hash "" names no algorithm`},
+
+		{name: "CA of a file", text: required + "CA: fixed:sha256:" + nix32 + "\n", narHash: "sha256:" + nix32, ca: "flat sha256:" + nix32},
+		{name: "CA of a NAR", text: required + "CA: fixed:r:sha256:" + base16 + "\n", narHash: "sha256:" + nix32, ca: "archive sha256:" + nix32},
+		{name: "CA of a NAR with another algorithm", text: required + "CA: fixed:r:md5:" + md5 + "\n", narHash: "sha256:" + nix32, ca: "archive md5:" + md5},
+		{name: "CA of a text", text: required + "CA: text:sha256:" + base64 + "\n", narHash: "sha256:" + nix32, ca: "text sha256:" + nix32},
+		{name: "empty CA", text: required + "CA: \n", narHash: "sha256:" + nix32},
+		{name: "CA without a colon", text: required + "CA: fixed\n", wantErr: `line 5: CA: no ":" ends the kind of content address`},
+		{name: "CA of an unknown kind", text: required + "CA: output:sha256:" + nix32 + "\n", wantErr: `line 5: CA: the kind "output" is neither text nor fixed`},
+		{name: "CA of a Git tree", text: required + "CA: fixed:git:sha1:j5017z2659ircaz04lnkddx4vibr8xcf\n", wantErr: "line 5: CA: the method git needs an experimental feature of Nix that is off by default"},
+		{name: "CA of a text with a method", text: required + "CA: text:r:sha256:" + nix32 + "\n", wantErr: `line 5: CA: "r" is none of the hash algorithms md5, sha1, sha256 and sha512`},
+		{name: "CA without a digest", text: required + "CA: fixed:r:sha256\n", wantErr: `line 5: CA: no ":" separates a hash algorithm from a digest`},
+		{name: "CA in the SRI form", text: required + "CA: fixed:r:sha256-" + base64 + "\n", wantErr: `line 5: CA: no ":" separates a hash algorithm from a digest`},
+		{name: "CA with a damaged digest", text: required + "CA: fixed:r:sha256:zzz\n", wantErr: `line 5: CA: "zzz" is not a sha256 digest of 32 bytes in base 16, Nix's base 32 or Base64`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			info, err := Parse(nixStore, tt.text)
+			switch {
+			case tt.wantErr != "" && (err == nil || err.Error() != tt.wantErr):
+				t.Errorf("error = %v, want %q", err, tt.wantErr)
+			case tt.wantErr == "" && err != nil:
+				t.Errorf("error = %v, want none", err)
+			case tt.wantErr == "" && info.NarHash.Nix32() != tt.narHash:
+				t.Errorf("got the NAR hash %s, want %s", info.NarHash.Nix32(), tt.narHash)
+			case tt.wantErr == "" && describeContentAddress(info.CA) != tt.ca:
+				t.Errorf("got the content address %q, want %q", describeContentAddress(info.CA), tt.ca)
+			}
+		})
+	}
+}
+
 func TestAnErrorHoldsNoMoreThan64BytesOfAValue(t *testing.T) {
 	megabyte := strings.Repeat("a", 1<<20)
 	for _, line := range []string{
@@ -227,6 +341,12 @@ func TestAnErrorHoldsNoMoreThan64BytesOfAValue(t *testing.T) {
 		"References: " + megabyte,
 		"Deriver: " + megabyte,
 		"Sig: " + megabyte + " :YWJj",
+		"NarHash: " + megabyte,
+		"NarHash: sha256:" + megabyte,
+		"FileHash: " + megabyte + ":",
+		"CA: " + megabyte + ":",
+		"CA: fixed:" + megabyte + ":",
+		"CA: fixed:r:sha256:" + megabyte,
 	} {
 		_, err := Parse(nixStore, required+line+"\n")
 		if err == nil || len(err.Error()) > 250 || !strings.Contains(err.Error(), strings.Repeat("a", 60)+`"...`) {
