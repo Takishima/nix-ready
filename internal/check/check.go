@@ -41,42 +41,60 @@ type Failure struct {
 }
 
 func Run(ctx context.Context, request Request) (Report, error) {
+	looker, err := newLooker(request)
+	if err != nil {
+		return Report{}, err
+	}
+	return looker.look(ctx)
+}
+
+// looker remembers what the caches held at an earlier look, so a later look asks only for the rest.
+type looker struct {
+	dir       storepath.Dir
+	walker    *closure.Walker
+	onPurpose map[string]bool
+}
+
+func newLooker(request Request) (*looker, error) {
 	dir := request.StoreDir
 	paths, err := input.StorePaths(dir, request.WorkingDir, request.Paths)
 	if err != nil {
-		return Report{}, err
+		return nil, err
 	}
 	mayBeMissing, err := input.StorePaths(dir, request.WorkingDir, request.MayBeMissing)
 	if err != nil {
-		return Report{}, err
+		return nil, err
 	}
 	switch {
 	case len(paths) == 0:
-		return Report{}, errors.New("no path to check")
+		return nil, errors.New("no path to check")
 	case len(request.Caches) == 0:
-		return Report{}, errors.New("no cache to ask")
+		return nil, errors.New("no cache to ask")
 	}
 
 	client := cache.NewClient(dir, request.NetrcFile, request.Proxies)
-	walked, err := closure.NewWalker(client, request.Caches, paths, request.OutputsOnly).Walk(ctx)
-	if err != nil {
-		return Report{}, err
-	}
-
 	onPurpose := make(map[string]bool, len(mayBeMissing))
 	for _, path := range mayBeMissing {
 		onPurpose[path.BaseName()] = true
 	}
+	return &looker{dir, closure.NewWalker(client, request.Caches, paths, request.OutputsOnly), onPurpose}, nil
+}
+
+func (l *looker) look(ctx context.Context) (Report, error) {
+	walked, err := l.walker.Walk(ctx)
+	if err != nil {
+		return Report{}, err
+	}
 	var report Report
 	for _, path := range walked.MissingSoFar {
-		if onPurpose[path.BaseName()] {
-			report.MissingOnPurpose = append(report.MissingOnPurpose, dir.Join(path))
+		if l.onPurpose[path.BaseName()] {
+			report.MissingOnPurpose = append(report.MissingOnPurpose, l.dir.Join(path))
 		} else {
-			report.Missing = append(report.Missing, dir.Join(path))
+			report.Missing = append(report.Missing, l.dir.Join(path))
 		}
 	}
 	for _, failure := range walked.Unknown {
-		report.Unknown = append(report.Unknown, Failure{dir.Join(failure.Path), failure.Err})
+		report.Unknown = append(report.Unknown, Failure{l.dir.Join(failure.Path), failure.Err})
 	}
 	return report, nil
 }
