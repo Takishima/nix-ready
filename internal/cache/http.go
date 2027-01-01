@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Takishima/nix-ready/internal/host"
 	"github.com/Takishima/nix-ready/internal/proxy"
 )
 
@@ -160,9 +161,13 @@ func (c *Client) follow(ctx context.Context, first *url.URL) (*http.Response, er
 			return response, nil
 		}
 		response.Body.Close()
-		next, err := address.Parse(location)
+		reference, err := host.ParseAddress(location)
+		if err != nil {
+			return nil, errBadRedirect
+		}
+		next := address.ResolveReference(reference)
 		switch {
-		case err != nil || (next.Scheme != "http" && next.Scheme != "https") || next.Hostname() == "":
+		case (next.Scheme != "http" && next.Scheme != "https") || next.Hostname() == "":
 			return nil, errBadRedirect
 		case next.User != nil:
 			return nil, errRedirectWithLogin

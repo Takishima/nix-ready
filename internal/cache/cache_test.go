@@ -434,6 +434,8 @@ func TestOpenRefusesAnAddress(t *testing.T) {
 		{address: "https://alice:s3cret@cache.example/", failure: login},
 		{address: "https://s3cret@cache.example/", failure: login},
 		{address: "https://alice:s3cret@cache.example/%zz", failure: noURL},
+		{address: "https://alice:s3cret@cache$example/", failure: noURL},
+		{address: "https://alice:s3cret@b%C3%BCcher.example/", failure: noURL},
 		{address: "https:alice:s3cret@cache.example", failure: noURL},
 		{address: "alice:s3cret@cache.example", failure: noURL},
 	}
@@ -895,6 +897,34 @@ func TestCredentialsComeFromTheNetrcFile(t *testing.T) {
 	})
 }
 
+func TestTheHostOfACacheIsReadAsCurlDoes(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		login, _, _ := r.BasicAuth()
+		switch {
+		case login != "alice" || !strings.HasPrefix(r.Host, "127.0.0.1:"):
+			w.WriteHeader(http.StatusUnauthorized)
+		case strings.HasSuffix(r.URL.Path, cacheInfoFile):
+			io.WriteString(w, storeDirLine)
+		default:
+			io.WriteString(w, helloNarinfo)
+		}
+	}))
+	t.Cleanup(server.Close)
+	_, port, _ := net.SplitHostPort(server.Listener.Addr().String())
+	netrcFile := filepath.Join(t.TempDir(), "netrc")
+	writeFile(t, filepath.Dir(netrcFile), "netrc", "machine 127.0.0.1 login alice password s3cret\n")
+
+	for _, host := range []string{"127.1", "0x7f.1", "2130706433", "0177.0.0.1", "127.0.0.1.", "%31%32%37.0.0.1"} {
+		t.Run(host, func(t *testing.T) {
+			client, _ := clientWithoutWaits(netrcFile)
+			_, found, err := open(t, client, "http://"+host+":"+port).Lookup(t.Context(), storePath(t, baseName))
+			if !found || err != nil {
+				t.Errorf("Lookup gave found %v and the error %v", found, err)
+			}
+		})
+	}
+}
+
 // hosts answers for every host of a redirect test: it sends a request for the narinfo on to
 // target, a request for /signed on to second.example, and records what else arrives.
 type hosts struct {
@@ -948,6 +978,14 @@ func TestLookupAfterARedirect(t *testing.T) {
 			seen: []string{"second.example/moved login=bob:two referer="},
 		},
 		{
+			name: "a host as curl reads it", cache: "http://first.example", target: "http://s%65cond.example/moved",
+			seen: []string{"second.example/moved login=bob:two referer="},
+		},
+		{
+			name: "an address as curl reads it", cache: "http://first.example", target: "//0x7f.1/moved",
+			seen: []string{"127.0.0.1/moved login=: referer="},
+		},
+		{
 			name: "no login for a subdomain", cache: "http://first.example", target: "http://sub.first.example/moved",
 			seen: []string{"sub.first.example/moved login=: referer="},
 		},
@@ -977,6 +1015,10 @@ func TestLookupAfterARedirect(t *testing.T) {
 		},
 		{
 			name: "another scheme", cache: "http://first.example", target: "ftp://second.example/moved",
+			failure: errBadRedirect,
+		},
+		{
+			name: "a host outside ASCII", cache: "http://first.example", target: "http://s%C3%A9cond.example/moved",
 			failure: errBadRedirect,
 		},
 	}

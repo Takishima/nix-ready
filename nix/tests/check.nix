@@ -94,6 +94,17 @@
         status, out = machine.execute(f"{wrong_password} {check} --cache http://127.0.0.1 {dependent} 2>&1")
         assert status == 2 and "the SOCKS proxy refused the login" in out, out
 
+    with subtest("check reads a host as Nix does: an escape, an address in hexadecimal, and no name outside ASCII"):
+        spelled = "http_proxy=http://0x7f.1:8888"
+        nix_that_remembers_nothing = f"XDG_CACHE_HOME=$(mktemp -d) {nix}"
+        out = machine.succeed(f"{spelled} {check} --cache http://%6Cocalhost {dependent}")
+        assert out == "ready\n", out
+        machine.succeed(f"{spelled} {nix_that_remembers_nothing} path-info --store http://%6Cocalhost {dependent}")
+        status, out = machine.execute(f"{spelled} {check} --cache http://b%C3%BCcher.localhost {dependent} 2>&1")
+        assert status == 2 and "is not a URL" in out, out
+        status, out = machine.execute(f"{spelled} {nix} path-info --store http://b%C3%BCcher.localhost {dependent} 2>&1")
+        assert status != 0 and "URL using bad/illegal format" in out, out
+
     limited = "--cache http://localhost/limited"
     asks_to_wait = "HTTP status 503, and the cache asks to wait 120 seconds, where a lookup waits 60 at most"
 

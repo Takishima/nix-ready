@@ -24,7 +24,7 @@ import (
 )
 
 // The resolver refuses a label of more than 63 bytes without asking a server.
-var noSuchHost = "s3cret\u009b" + strings.Repeat("a", 64) + ".invalid"
+var noSuchHost = "s3cret" + strings.Repeat("a", 64) + ".invalid"
 
 // sending answers the first bytes of each connection with answer, whatever they ask.
 func sending(t *testing.T, answer string) string {
