@@ -1,6 +1,7 @@
 package cache
 
 import (
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -93,6 +94,7 @@ func clientThrough(t *testing.T, proxies proxy.Variables) (*Client, *[]time.Dura
 	t.Helper()
 	client, delays := withoutWaits(NewClient("/nix/store", "", proxies))
 	t.Cleanup(client.transport.CloseIdleConnections)
+	t.Cleanup(client.socks.CloseIdleConnections)
 	return client, delays
 }
 
@@ -144,40 +146,170 @@ func TestLookupAsksAnHTTPSCacheThroughATunnel(t *testing.T) {
 	}
 }
 
-func TestLookupAsksThroughASOCKS5Proxy(t *testing.T) {
-	server := fakeCache(t, respond(200, helloNarinfo))
+// fakeSOCKS takes a login when it is offered one, joins each connection to the server at
+// upstream, and records what each connection asked for.
+type fakeSOCKS struct {
+	upstream string
+	mu       sync.Mutex
+	asked    []string
+}
+
+func startSOCKS(t *testing.T, upstream string) (*fakeSOCKS, string) {
+	t.Helper()
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { listener.Close() })
-	asked := make(chan string, 1)
+	through := &fakeSOCKS{upstream: upstream}
 	go func() {
-		client, err := listener.Accept()
+		for {
+			client, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			go through.serve(client)
+		}
+	}()
+	return through, listener.Addr().String()
+}
+
+func (p *fakeSOCKS) serve(client net.Conn) {
+	read := func(length byte) []byte {
+		bytes := make([]byte, length)
+		io.ReadFull(client, bytes)
+		return bytes
+	}
+	login := "none"
+	if methods := read(read(2)[1]); slices.Contains(methods, 2) {
+		client.Write([]byte{5, 2})
+		user := read(read(2)[1])
+		login = string(user) + ":" + string(read(read(1)[0]))
+		client.Write([]byte{1, 0})
+	} else {
+		client.Write([]byte{5, 0})
+	}
+	host := "an address"
+	switch read(4)[3] {
+	case 1:
+		read(net.IPv4len)
+	case 4:
+		read(net.IPv6len)
+	default:
+		host = string(read(read(1)[0]))
+	}
+	p.mu.Lock()
+	p.asked = append(p.asked, fmt.Sprintf("login %s, to %s, port %d", login, host, binary.BigEndian.Uint16(read(2))))
+	p.mu.Unlock()
+	client.Write([]byte{5, 0, 0, 1, 0, 0, 0, 0, 0, 0})
+	join(client, p.upstream)
+}
+
+func (p *fakeSOCKS) requests() []string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return slices.Clone(p.asked)
+}
+
+func TestLookupAsksThroughASOCKSProxy(t *testing.T) {
+	secure := httptest.NewTLSServer(http.HandlerFunc(asCache))
+	t.Cleanup(secure.Close)
+	plain := fakeCache(t, respond(200, helloNarinfo))
+	for _, test := range []struct{ cache, variable, want string }{
+		{"http://cache.example.org", "socks5h://%s", "login none, to cache.example.org, port 80"},
+		{"http://localhost:8080", "socks5://%s", "login none, to an address, port 8080"},
+		{"http://cache.example.org", "socks5h://user:secret@%s", "login user:secret, to cache.example.org, port 80"},
+		{"http://cache.example.org", "socks5h://:secret@%s", "login :secret, to cache.example.org, port 80"},
+		{"https://example.com", "socks5h://%s", "login none, to example.com, port 443"},
+	} {
+		t.Run(test.cache+" "+test.variable, func(t *testing.T) {
+			upstream := plain
+			if strings.HasPrefix(test.cache, "https:") {
+				upstream = secure
+			}
+			through, address := startSOCKS(t, upstream.Listener.Addr().String())
+			client, _ := clientThrough(t, proxy.Variables{All: proxy.Variable{Name: "all_proxy", Value: fmt.Sprintf(test.variable, address)}})
+			client.socks.TLSClientConfig = secure.Client().Transport.(*http.Transport).TLSClientConfig
+			client.timeout = 5 * time.Second
+
+			_, found, err := open(t, client, test.cache).Lookup(t.Context(), storePath(t, baseName))
+
+			if !found || err != nil {
+				t.Errorf("Lookup gave found %v and the error %v", found, err)
+			}
+			if got, want := through.requests(), []string{test.want}; !slices.Equal(got, want) {
+				t.Errorf("the proxy was asked for %q, want %q", got, want)
+			}
+		})
+	}
+}
+
+func TestAnHTTPSCacheIsAskedOverHTTP2ThroughASOCKSProxy(t *testing.T) {
+	protocols := make(chan string, 1)
+	secure := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		protocols <- r.Proto
+		asCache(w, r)
+	}))
+	secure.EnableHTTP2 = true
+	secure.StartTLS()
+	t.Cleanup(secure.Close)
+	_, address := startSOCKS(t, secure.Listener.Addr().String())
+	client, _ := clientThrough(t, proxy.Variables{All: proxy.Variable{Name: "all_proxy", Value: "socks5h://" + address}})
+	client.socks.TLSClientConfig = secure.Client().Transport.(*http.Transport).TLSClientConfig
+
+	open(t, client, "https://example.com")
+
+	if got := <-protocols; got != "HTTP/2.0" {
+		t.Errorf("Open asked over %s, want HTTP/2.0", got)
+	}
+}
+
+func TestASpellingOfAHostThatNoProxyDoesNotNameIsAskedThroughTheSOCKSProxy(t *testing.T) {
+	server := fakeCache(t, respond(200, helloNarinfo))
+	_, port, _ := net.SplitHostPort(server.Listener.Addr().String())
+	through, address := startSOCKS(t, server.Listener.Addr().String())
+	client, _ := clientThrough(t, proxy.Variables{
+		All:     proxy.Variable{Name: "all_proxy", Value: "socks5h://" + address},
+		NoProxy: proxy.Variable{Name: "no_proxy", Value: "localhost"},
+	})
+
+	open(t, client, "http://localhost:"+port)
+	// The full-width l makes another spelling of localhost, and Go keeps one pool for the two.
+	open(t, client, "http://\uff4cocalhost:"+port)
+
+	if got, want := through.requests(), []string{"login none, to localhost, port " + port}; !slices.Equal(got, want) {
+		t.Errorf("the proxy was asked for %q, want %q", got, want)
+	}
+}
+
+func TestASOCKSProxyThatNeverAnswersIsLeftWhenTheRequestTimesOut(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { listener.Close() })
+	left := make(chan struct{})
+	go func() {
+		silent, err := listener.Accept()
 		if err != nil {
 			return
 		}
-		greeting, request := make([]byte, 3), make([]byte, 5)
-		io.ReadFull(client, greeting)
-		client.Write([]byte{5, 0})
-		io.ReadFull(client, request)
-		nameAndPort := make([]byte, int(request[4])+2)
-		io.ReadFull(client, nameAndPort)
-		name, port := nameAndPort[:request[4]], binary.BigEndian.Uint16(nameAndPort[request[4]:])
-		asked <- fmt.Sprintf("%v %s:%d", request[:4], name, port)
-		client.Write([]byte{5, 0, 0, 1, 0, 0, 0, 0, 0, 0})
-		join(client, server.Listener.Addr().String())
+		defer silent.Close()
+		io.Copy(io.Discard, silent)
+		close(left)
 	}()
-	value := "socks5://" + listener.Addr().String()
-	client, _ := clientThrough(t, proxy.Variables{All: proxy.Variable{Name: "all_proxy", Value: value}})
+	client, _ := clientThrough(t, proxy.Variables{HTTP: proxy.Variable{Name: "http_proxy", Value: "socks5h://" + listener.Addr().String()}})
+	client.timeout = 100 * time.Millisecond
 
-	_, found, err := open(t, client, "http://cache.example.org").Lookup(t.Context(), storePath(t, baseName))
+	_, err = client.Open(t.Context(), "http://cache.example.org")
 
-	if !found || err != nil {
-		t.Errorf("Lookup gave found %v and the error %v", found, err)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("Open gave the error %v, want %v", err, context.DeadlineExceeded)
 	}
-	if got, want := <-asked, "[5 1 0 3] cache.example.org:80"; got != want {
-		t.Errorf("the proxy was asked for %q, want %q", got, want)
+	select {
+	case <-left:
+	case <-time.After(5 * time.Second):
+		t.Error("the connection to the proxy stayed open after the request timed out")
 	}
 }
 

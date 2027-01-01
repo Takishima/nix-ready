@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/url"
 	"slices"
@@ -35,6 +36,14 @@ type chosenProxy struct{}
 func proxyOf(ctx context.Context) *url.URL {
 	through, _ := ctx.Value(chosenProxy{}).(*url.URL)
 	return through
+}
+
+// The transport dials on a context that does not end with its request, so a SOCKS proxy that
+// never answers is given the time limit of a request.
+func (c *Client) dialSOCKS(ctx context.Context, _, address string) (net.Conn, error) {
+	ctx, cancel := context.WithTimeout(ctx, c.timeout)
+	defer cancel()
+	return proxy.DialSOCKS(ctx, proxyOf(ctx), address)
 }
 
 type tunnelRefused int
@@ -141,7 +150,11 @@ func (c *Client) ask(request *http.Request) (*http.Response, error) {
 	if err != nil {
 		return nil, err
 	}
-	response, err := c.transport.RoundTrip(request.WithContext(context.WithValue(request.Context(), chosenProxy{}, through)))
+	transport := c.transport
+	if proxy.SpeaksSOCKS(through) {
+		transport = c.socks
+	}
+	response, err := transport.RoundTrip(request.WithContext(context.WithValue(request.Context(), chosenProxy{}, through)))
 	switch {
 	case err == nil:
 		return response, nil

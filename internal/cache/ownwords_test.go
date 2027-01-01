@@ -99,8 +99,10 @@ func TestAnErrorHoldsNothingThatAProxySent(t *testing.T) {
 	}{
 		"no HTTP, for a cache over HTTP":  {"http://cache.example.org", "http://%s", "SSH-2.0-s3cret\x1b[31m\r\n", errUnreadable},
 		"no HTTP, for a cache over HTTPS": {"https://cache.example.org", "http://%s", "HTTP/1.1 s3cret\u009b\r\n\r\n", errUnreadable},
-		"no SOCKS":                        {"http://cache.example.org", "socks5://%s", "SSH-2.0-s3cret\r\n", errSOCKS},
-		"SOCKS that refuses the login":    {"http://cache.example.org", "socks5://user:s3cret@%s", "\x05\x02\x01\x01", errSOCKS},
+		"no SOCKS":                        {"http://cache.example.org", "socks5h://%s", "SSH-2.0-s3cret\r\n", proxy.SOCKSError("did not answer as a SOCKS5 proxy")},
+		"SOCKS that refuses the login":    {"http://cache.example.org", "socks5h://user:s3cret@%s", "\x05\x02\x01\x01", proxy.SOCKSError("refused the login")},
+		"SOCKS that refuses to connect":   {"http://cache.example.org", "socks5h://%s", "\x05\x00\x05\x02\x00\x03\x06s3cret\x00\x00", proxy.SOCKSError("refused the connection with code 2")},
+		"SOCKS that hangs up":             {"http://cache.example.org", "socks5h://%s", "\x05", errCutShort},
 		"no TLS, for a proxy over HTTPS":  {"http://cache.example.org", "https://%s", "s3cret\r\n", errNoConnection},
 		"a tunnel that is refused":        {"https://cache.example.org", "http://%s", "HTTP/1.1 407 s3cret\r\n\r\n", tunnelRefused(407)},
 	} {
