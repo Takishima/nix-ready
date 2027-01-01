@@ -392,23 +392,25 @@ func TestASOCKSProxyThatDoesNotOpenTheConnectionIsAnErrorInFixedWords(t *testing
 		target string
 		script []string
 		want   string
+		// Whether asking the proxy again gives the same error.
+		lasts bool
 	}{
-		"no SOCKS5 in the first answer":     {"socks5h", nil, toCache, []string{"\x04\x00"}, notSOCKS5},
-		"none of the logins":                {"socks5h", login, toCache, []string{"\x05\xff"}, noLogins},
-		"a login by another method":         {"socks5h", nil, toCache, []string{"\x05\x01"}, noLogins},
-		"a login that is refused":           {"socks5h", login, toCache, []string{loginChosen, "\x01\x01"}, "the SOCKS proxy refused the login"},
-		"a user name of 256 bytes":          {"socks5h", url.UserPassword(strings.Repeat("u", 256), "secret"), toCache, []string{loginChosen}, tooLong},
-		"a password of 256 bytes":           {"socks5h", url.UserPassword("user", strings.Repeat("p", 256)), toCache, []string{loginChosen}, tooLong},
-		"a name of 256 bytes":               {"socks5h", nil, strings.Repeat("n", 256) + ":80", nil, "the SOCKS proxy cannot be sent a host name of more than 255 bytes"},
-		"a connection that is refused":      {"socks5h", nil, toCache, []string{noLoginChosen, "\x05\x05\x00\x01\x00\x00\x00\x00\x00\x00"}, "the SOCKS proxy refused the connection with code 5"},
-		"a refusal that ends with a name":   {"socks5h", nil, toCache, []string{noLoginChosen, "\x05\x04\x00\x03\x06s3cret\x00\x00"}, "the SOCKS proxy refused the connection with code 4"},
-		"no SOCKS5 in the last answer":      {"socks5h", nil, toCache, []string{noLoginChosen, "\x04\x00\x00\x01\x00\x00\x00\x00\x00\x00"}, notSOCKS5},
-		"an answer with an unknown address": {"socks5h", nil, toCache, []string{noLoginChosen, "\x05\x00\x00\x09\x00\x00\x00\x00\x00\x00"}, notSOCKS5},
-		"socks4, a connection refused":      {"socks4", nil, toCache, []string{"\x00\x5b\x00\x00\x00\x00\x00\x00"}, "the SOCKS proxy refused the connection with code 91"},
-		"socks4, no SOCKS4 in the answer":   {"socks4", nil, toCache, []string{"\x04\x5a\x00\x00\x00\x00\x00\x00"}, "the SOCKS proxy did not answer as a SOCKS4 proxy"},
-		"socks4, a user name of 256 bytes":  {"socks4", url.User(strings.Repeat("u", 256)), toCache, nil, "the SOCKS proxy cannot be sent a user name of more than 255 bytes"},
-		"socks4, an IPv6 address":           {"socks4", nil, "[2001:db8::7]:80", nil, "the SOCKS proxy speaks SOCKS4, which reaches IPv4 addresses alone"},
-		"socks4a, a name of 255 bytes":      {"socks4a", nil, strings.Repeat("n", 255) + ":80", nil, "the SOCKS proxy cannot be sent a host name of more than 254 bytes"},
+		"no SOCKS5 in the first answer":     {"socks5h", nil, toCache, []string{"\x04\x00"}, notSOCKS5, false},
+		"none of the logins":                {"socks5h", login, toCache, []string{"\x05\xff"}, noLogins, true},
+		"a login by another method":         {"socks5h", nil, toCache, []string{"\x05\x01"}, noLogins, true},
+		"a login that is refused":           {"socks5h", login, toCache, []string{loginChosen, "\x01\x01"}, "the SOCKS proxy refused the login", true},
+		"a user name of 256 bytes":          {"socks5h", url.UserPassword(strings.Repeat("u", 256), "secret"), toCache, []string{loginChosen}, tooLong, true},
+		"a password of 256 bytes":           {"socks5h", url.UserPassword("user", strings.Repeat("p", 256)), toCache, []string{loginChosen}, tooLong, true},
+		"a name of 256 bytes":               {"socks5h", nil, strings.Repeat("n", 256) + ":80", nil, "the SOCKS proxy cannot be sent a host name of more than 255 bytes", true},
+		"a connection that is refused":      {"socks5h", nil, toCache, []string{noLoginChosen, "\x05\x05\x00\x01\x00\x00\x00\x00\x00\x00"}, "the SOCKS proxy refused the connection with code 5", false},
+		"a refusal that ends with a name":   {"socks5h", nil, toCache, []string{noLoginChosen, "\x05\x04\x00\x03\x06s3cret\x00\x00"}, "the SOCKS proxy refused the connection with code 4", false},
+		"no SOCKS5 in the last answer":      {"socks5h", nil, toCache, []string{noLoginChosen, "\x04\x00\x00\x01\x00\x00\x00\x00\x00\x00"}, notSOCKS5, false},
+		"an answer with an unknown address": {"socks5h", nil, toCache, []string{noLoginChosen, "\x05\x00\x00\x09\x00\x00\x00\x00\x00\x00"}, notSOCKS5, false},
+		"socks4, a connection refused":      {"socks4", nil, toCache, []string{"\x00\x5b\x00\x00\x00\x00\x00\x00"}, "the SOCKS proxy refused the connection with code 91", false},
+		"socks4, no SOCKS4 in the answer":   {"socks4", nil, toCache, []string{"\x04\x5a\x00\x00\x00\x00\x00\x00"}, "the SOCKS proxy did not answer as a SOCKS4 proxy", false},
+		"socks4, a user name of 256 bytes":  {"socks4", url.User(strings.Repeat("u", 256)), toCache, nil, "the SOCKS proxy cannot be sent a user name of more than 255 bytes", true},
+		"socks4, an IPv6 address":           {"socks4", nil, "[2001:db8::7]:80", nil, "the SOCKS proxy speaks SOCKS4, which reaches IPv4 addresses alone", true},
+		"socks4a, a name of 255 bytes":      {"socks4a", nil, strings.Repeat("n", 255) + ":80", nil, "the SOCKS proxy cannot be sent a host name of more than 254 bytes", true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			fake := startSOCKS(t, "tcp", test.script)
@@ -418,6 +420,9 @@ func TestASOCKSProxyThatDoesNotOpenTheConnectionIsAnErrorInFixedWords(t *testing
 			var fixed SOCKSError
 			if !errors.As(err, &fixed) || err.Error() != test.want {
 				t.Errorf("DialSOCKS gave the error %v, want the SOCKSError %q", err, test.want)
+			}
+			if got := fixed.WillNotPass(); got != test.lasts {
+				t.Errorf("WillNotPass() = %v for the error %v, want %v", got, err, test.lasts)
 			}
 		})
 	}
