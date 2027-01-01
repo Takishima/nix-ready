@@ -56,6 +56,14 @@ func (c *Client) dialSOCKS(ctx context.Context, _, address string) (net.Conn, er
 	return proxy.DialSOCKS(ctx, proxyOf(ctx), address)
 }
 
+// askedToWait ends a lookup whose cache asks for a longer wait than a lookup makes.
+type askedToWait struct {
+	error
+	wait time.Duration
+}
+
+func (a askedToWait) Unwrap() error { return a.error }
+
 type tunnelRefused int
 
 func (status tunnelRefused) Error() string {
@@ -72,8 +80,8 @@ func (c *Client) overHTTP(cache *url.URL) fetcher {
 			case !errors.As(err, &failure):
 				return content, answer, err
 			case failure.retryAfter > maxRetryDelay:
-				return nil, 0, fmt.Errorf("%w, and the cache asks to wait %.0f seconds, where a lookup waits %.0f at most",
-					failure.error, failure.retryAfter.Round(time.Second).Seconds(), maxRetryDelay.Seconds())
+				return nil, 0, askedToWait{fmt.Errorf("%w, and the cache asks to wait %.0f seconds, where a lookup waits %.0f at most",
+					failure.error, failure.retryAfter.Round(time.Second).Seconds(), maxRetryDelay.Seconds()), failure.retryAfter}
 			case attempt == maxAttempts:
 				return nil, 0, fmt.Errorf("%w, at attempt %d of %d", failure.error, attempt, maxAttempts)
 			}

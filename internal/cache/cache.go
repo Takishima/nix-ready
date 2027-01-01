@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Takishima/nix-ready/internal/narinfo"
@@ -27,6 +28,7 @@ const (
 	// Nix's default for http-connections.
 	MaxParallelRequests = 25
 	maxFileSize         = 4 << 20
+	skipAfterFailure    = time.Minute
 )
 
 var errTooLarge = fmt.Errorf("the file is larger than %d bytes", maxFileSize)
@@ -41,6 +43,8 @@ type Client struct {
 	credentials []netrcEntry
 	slots       chan struct{}
 	sleep       func(context.Context, time.Duration) error
+	// By address, so that a cache that did not open is still skipped when it is opened again.
+	skips sync.Map
 }
 
 type Cache struct {
@@ -116,7 +120,7 @@ func (c *Client) Open(ctx context.Context, address string) (*Cache, error) {
 	case hasLogin:
 		return nil, fmt.Errorf("%s: a login in the address of a cache is not read: it belongs in the netrc file %s", cache.address, c.netrcFile)
 	case (location.Scheme == "http" || location.Scheme == "https") && location.Hostname() != "":
-		cache.fetch = c.overHTTP(location)
+		cache.fetch = c.skippedAfterAFailure(cache.address, c.overHTTP(location))
 	case location.Scheme == "file" && location.Host == "" && filepath.IsAbs(location.Path):
 		cache.fetch = fromFolder(location.Path)
 	default:
@@ -180,6 +184,46 @@ func (c *Cache) read(ctx context.Context, file string) ([]byte, answer, error) {
 		return nil, 0, fmt.Errorf("%s in %s: %w", file, c.address, err)
 	}
 	return c.fetch(ctx, file)
+}
+
+// skippedAfterAFailure gives up on a cache for a while once a request to it has failed, as Nix does from 2.36 on:
+// https://github.com/NixOS/nix/blob/2.36.1/src/libstore/http-binary-cache-store.cc#L148-L187
+func (c *Client) skippedAfterAFailure(address string, fetch fetcher) fetcher {
+	kept, _ := c.skips.LoadOrStore(address, &skip{})
+	skip := kept.(*skip)
+	return func(ctx context.Context, file string) ([]byte, answer, error) {
+		skip.mu.Lock()
+		if time.Now().Before(skip.until) {
+			defer skip.mu.Unlock()
+			return nil, 0, skip.err
+		}
+		skip.mu.Unlock()
+		content, answer, err := fetch(ctx, file)
+		// A caller that stopped the request has learned nothing about the cache.
+		if err != nil && ctx.Err() == nil {
+			skip.mu.Lock()
+			defer skip.mu.Unlock()
+			lasts := skipAfterFailure
+			// Asking before the time that the cache named would only spend a request.
+			var asked askedToWait
+			namesATime := errors.As(err, &asked)
+			if namesATime {
+				lasts = max(lasts, asked.wait)
+			}
+			// A lookup that was in flight does not prolong the skip, unless its cache names a later time.
+			if now := time.Now(); !now.Before(skip.until) || namesATime && now.Add(lasts).After(skip.until) {
+				skip.until = now.Add(lasts)
+				skip.err = fmt.Errorf("%s is not asked again for %.0f seconds after an error: %w", address, lasts.Round(time.Second).Seconds(), err)
+			}
+		}
+		return content, answer, err
+	}
+}
+
+type skip struct {
+	mu    sync.Mutex
+	until time.Time
+	err   error
 }
 
 func fromFolder(folder string) fetcher {

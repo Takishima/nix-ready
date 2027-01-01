@@ -49,16 +49,20 @@ func storePath(t *testing.T, baseName string) storepath.Path {
 	return path
 }
 
-// fakeCache answers for nix-cache-info itself and hands every other request to narinfos.
-func fakeCache(t *testing.T, narinfos http.HandlerFunc) *httptest.Server {
-	t.Helper()
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+// withCacheInfo answers for nix-cache-info itself and hands every other request to narinfos.
+func withCacheInfo(narinfos http.HandlerFunc) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasSuffix(r.URL.Path, "/"+cacheInfoFile) {
 			io.WriteString(w, storeDirLine)
 			return
 		}
 		narinfos(w, r)
-	}))
+	})
+}
+
+func fakeCache(t *testing.T, narinfos http.HandlerFunc) *httptest.Server {
+	t.Helper()
+	server := httptest.NewServer(withCacheInfo(narinfos))
 	t.Cleanup(server.Close)
 	return server
 }
@@ -1113,6 +1117,279 @@ func (p pipes) dial(context.Context, string, string) (net.Conn, error) {
 	client, server := net.Pipe()
 	p <- server
 	return client, nil
+}
+
+// inMemory lets the client reach a fake cache over pipes, so that the clock of a synctest
+// bubble moves while connections are open.
+func inMemory(t *testing.T, client *Client, cache http.Handler) {
+	t.Helper()
+	server := &http.Server{Handler: cache}
+	network := make(pipes)
+	go server.Serve(network)
+	t.Cleanup(func() { server.Close() })
+	client.transport.DialContext = network.dial
+}
+
+func openInMemory(t *testing.T, client *Client, narinfos http.HandlerFunc) *Cache {
+	t.Helper()
+	inMemory(t, client, withCacheInfo(narinfos))
+	return open(t, client, "http://cache.example")
+}
+
+func TestAFailedLookupSkipsTheCacheForAMinute(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var requests atomic.Int32
+		var fails atomic.Bool
+		fails.Store(true)
+		client, _ := clientWithoutWaits("")
+		cache := openInMemory(t, client, func(w http.ResponseWriter, _ *http.Request) {
+			requests.Add(1)
+			if fails.Load() {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			io.WriteString(w, helloNarinfo)
+		})
+		path := storePath(t, baseName)
+
+		_, _, failure := cache.Lookup(t.Context(), path)
+		if failure == nil || requests.Load() != maxAttempts {
+			t.Fatalf("Lookup gave the error %v after %d requests, want %d", failure, requests.Load(), maxAttempts)
+		}
+		fails.Store(false)
+		time.Sleep(skipAfterFailure - time.Nanosecond)
+
+		_, found, err := cache.Lookup(t.Context(), path)
+		want := "http://cache.example is not asked again for 60 seconds after an error: " + failure.Error()
+		if found || err == nil || err.Error() != want {
+			t.Errorf("within the minute, Lookup gave found %v and the error %v, want the error %s", found, err, want)
+		}
+		if requests.Load() != maxAttempts {
+			t.Errorf("within the minute, the cache got %d more requests", requests.Load()-maxAttempts)
+		}
+		time.Sleep(time.Nanosecond)
+
+		if _, found, err := cache.Lookup(t.Context(), path); !found || err != nil {
+			t.Errorf("after the minute, Lookup gave found %v and the error %v", found, err)
+		}
+	})
+}
+
+func TestACacheThatAsksToWaitIsSkippedUntilThen(t *testing.T) {
+	for name, asksWithAnswer := range map[string]int32{"with its first answer": 1, "with the last answer of a lookup": maxAttempts} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var requests atomic.Int32
+				client, _ := clientWithoutWaits("")
+				cache := openInMemory(t, client, fromAnswer(&requests, asksWithAnswer, "300"))
+				path := storePath(t, baseName)
+				lookup := func() string {
+					_, _, err := cache.Lookup(t.Context(), path)
+					if err == nil {
+						t.Fatal("Lookup gave no error")
+					}
+					return err.Error()
+				}
+
+				first := lookup()
+				for _, pause := range []time.Duration{skipAfterFailure, 4*time.Minute - time.Nanosecond} {
+					time.Sleep(pause)
+					if got, want := lookup(), "http://cache.example is not asked again for 300 seconds after an error: "+first; got != want {
+						t.Errorf("%v after the answer, Lookup gave the error %s, want %s", pause, got, want)
+					}
+				}
+				if requests.Load() != asksWithAnswer {
+					t.Errorf("within the 300 seconds, the cache got %d more requests", requests.Load()-asksWithAnswer)
+				}
+				time.Sleep(time.Nanosecond)
+
+				if lookup(); requests.Load() != asksWithAnswer+1 {
+					t.Errorf("after the 300 seconds, the cache got %d more requests, want 1", requests.Load()-asksWithAnswer)
+				}
+			})
+		})
+	}
+}
+
+func TestALookupInFlightProlongsTheSkipWhenItsCacheAsksToWaitLonger(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const slowAnswer = skipAfterFailure / 2
+		slow := storePath(t, strings.Repeat("1", 32)+"-slow")
+		var requests atomic.Int32
+		client, _ := clientWithoutWaits("")
+		cache := openInMemory(t, client, func(w http.ResponseWriter, r *http.Request) {
+			requests.Add(1)
+			if strings.Contains(r.URL.Path, slow.Hash()) {
+				time.Sleep(slowAnswer)
+				w.Header().Set("Retry-After", "300")
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			w.WriteHeader(http.StatusUnauthorized)
+		})
+		path := storePath(t, baseName)
+
+		var inFlight sync.WaitGroup
+		inFlight.Go(func() { cache.Lookup(t.Context(), slow) })
+		synctest.Wait()
+		cache.Lookup(t.Context(), path)
+		inFlight.Wait()
+		asked := requests.Load()
+		time.Sleep(5*time.Minute - time.Nanosecond)
+		_, _, err := cache.Lookup(t.Context(), path)
+
+		if requests.Load() != asked || err == nil || !strings.Contains(err.Error(), "is not asked again for 300 seconds after an error: ") {
+			t.Errorf("within the 300 seconds, the cache got %d more requests and Lookup gave the error %v", requests.Load()-asked, err)
+		}
+		time.Sleep(time.Nanosecond)
+
+		if cache.Lookup(t.Context(), path); requests.Load() != asked+1 {
+			t.Errorf("after the 300 seconds, the cache got %d more requests, want 1", requests.Load()-asked)
+		}
+	})
+}
+
+func TestACacheThatDidNotOpenIsSkippedWhenItIsOpenedAgain(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var requests atomic.Int32
+		client, _ := clientWithoutWaits("")
+		inMemory(t, client, always(&requests, http.StatusInternalServerError))
+		failedOpen := func() string {
+			_, err := client.Open(t.Context(), "http://cache.example?priority=10")
+			if err == nil {
+				t.Fatal("Open gave no error")
+			}
+			return err.Error()
+		}
+
+		first := failedOpen()
+		time.Sleep(skipAfterFailure - time.Nanosecond)
+		if got, want := failedOpen(), "http://cache.example is not asked again for 60 seconds after an error: "+first; got != want {
+			t.Errorf("within the minute, Open gave the error %s, want %s", got, want)
+		}
+		if requests.Load() != maxAttempts {
+			t.Errorf("within the minute, the cache got %d more requests", requests.Load()-maxAttempts)
+		}
+		time.Sleep(time.Nanosecond)
+
+		if failedOpen(); requests.Load() != 2*maxAttempts {
+			t.Errorf("after the minute, the cache got %d requests in all, want %d", requests.Load(), 2*maxAttempts)
+		}
+	})
+}
+
+func TestWhichAnswersSkipTheCache(t *testing.T) {
+	tests := []struct {
+		name     string
+		narinfos http.HandlerFunc
+		skips    bool
+	}{
+		{name: "a status that is an error", narinfos: respond(http.StatusUnauthorized, ""), skips: true},
+		{name: "a lost connection", narinfos: hangUp, skips: true},
+		{name: "no answer in time", narinfos: func(_ http.ResponseWriter, r *http.Request) { <-r.Context().Done() }, skips: true},
+		{name: "an answer that cannot be decoded", narinfos: encoded(helloNarinfo, "bzip2"), skips: true},
+		{name: "a narinfo that cannot be read", narinfos: respond(http.StatusOK, "junk")},
+		{name: "a missing narinfo", narinfos: respond(http.StatusNotFound, "")},
+		{name: "a narinfo that the cache refuses to send", narinfos: respond(http.StatusForbidden, "")},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var requests atomic.Int32
+				client, _ := clientWithoutWaits("")
+				cache := openInMemory(t, client, func(w http.ResponseWriter, r *http.Request) {
+					requests.Add(1)
+					tt.narinfos(w, r)
+				})
+				path := storePath(t, baseName)
+
+				cache.Lookup(t.Context(), path)
+				asked := requests.Load()
+				cache.Lookup(t.Context(), path)
+
+				if skipped := requests.Load() == asked; skipped != tt.skips {
+					t.Errorf("the cache was skipped: %v, want %v", skipped, tt.skips)
+				}
+			})
+		})
+	}
+}
+
+func TestALookupThatItsCallerStopsDoesNotSkipTheCache(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		var requests atomic.Int32
+		client, _ := clientWithoutWaits("")
+		cache := openInMemory(t, client, func(w http.ResponseWriter, r *http.Request) {
+			if requests.Add(1) == 1 {
+				cancel()
+				<-r.Context().Done()
+			}
+			io.WriteString(w, helloNarinfo)
+		})
+		path := storePath(t, baseName)
+
+		if _, _, err := cache.Lookup(ctx, path); !errors.Is(err, context.Canceled) {
+			t.Fatalf("the stopped Lookup gave the error %v", err)
+		}
+		if _, found, err := cache.Lookup(t.Context(), path); !found || err != nil {
+			t.Errorf("the next Lookup gave found %v and the error %v", found, err)
+		}
+	})
+}
+
+func TestALookupInFlightDoesNotProlongTheSkip(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const slowAnswer = skipAfterFailure / 2
+		slow := storePath(t, strings.Repeat("1", 32)+"-slow")
+		var requests atomic.Int32
+		client, _ := clientWithoutWaits("")
+		cache := openInMemory(t, client, func(w http.ResponseWriter, r *http.Request) {
+			requests.Add(1)
+			if strings.Contains(r.URL.Path, slow.Hash()) {
+				time.Sleep(slowAnswer)
+			}
+			w.WriteHeader(http.StatusUnauthorized)
+		})
+		path := storePath(t, baseName)
+
+		var inFlight sync.WaitGroup
+		inFlight.Go(func() { cache.Lookup(t.Context(), slow) })
+		synctest.Wait()
+		cache.Lookup(t.Context(), path)
+		inFlight.Wait()
+		time.Sleep(skipAfterFailure - slowAnswer)
+		asked := requests.Load()
+		cache.Lookup(t.Context(), path)
+
+		if requests.Load() != asked+1 {
+			t.Errorf("a minute after the first failure, the cache got %d requests, want 1", requests.Load()-asked)
+		}
+	})
+}
+
+func TestAFolderCacheIsNotSkippedAfterAFailure(t *testing.T) {
+	folder := t.TempDir()
+	writeFile(t, folder, cacheInfoFile, storeDirLine)
+	inTheWay := filepath.Join(folder, narinfoFile)
+	if err := os.Mkdir(inTheWay, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	client, _ := clientWithoutWaits("")
+	cache := open(t, client, "file://"+folder)
+	path := storePath(t, baseName)
+
+	if _, found, err := cache.Lookup(t.Context(), path); found || err == nil {
+		t.Fatalf("Lookup read a folder as a narinfo: found %v and the error %v", found, err)
+	}
+	if err := os.Remove(inTheWay); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, folder, narinfoFile, helloNarinfo)
+
+	if _, found, err := cache.Lookup(t.Context(), path); !found || err != nil {
+		t.Errorf("the next Lookup gave found %v and the error %v", found, err)
+	}
 }
 
 func TestClientKeepsIdleConnections(t *testing.T) {
