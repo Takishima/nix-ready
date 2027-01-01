@@ -425,7 +425,7 @@ func TestCheckExplainsItsFlags(t *testing.T) {
 
 func TestCheckFailsWhenStandardInputCannotBeRead(t *testing.T) {
 	var stdout, stderr bytes.Buffer
-	program := cli{iotest.ErrReader(errors.New("closed")), &stdout, &stderr, standIn{}.run, standIn{}.getenv}
+	program := cli{iotest.ErrReader(errors.New("closed")), &stdout, &stderr, standIn{}.run, standIn{}.getenv, noSignal}
 	code := program.run(context.Background(), []string{"check", "--stdin"})
 	wantOutcome(t, code, stdout.String(), stderr.String(), 2, "", "nix-ready: standard input: closed\n")
 }
@@ -435,7 +435,7 @@ func TestCheckFailsWhenOutputCannotBeWritten(t *testing.T) {
 	cache.hold(app)
 	for _, format := range []string{"--stdin", "--json"} {
 		var stderr bytes.Buffer
-		program := cli{strings.NewReader(""), closedWriter{}, &stderr, machine(cache).run, machine(cache).getenv}
+		program := cli{strings.NewReader(""), closedWriter{}, &stderr, machine(cache).run, machine(cache).getenv, noSignal}
 		if code := program.run(context.Background(), []string{"check", cache.in(app), format}); code != 2 {
 			t.Errorf("exit code with %s = %d, want 2", format, code)
 		}
