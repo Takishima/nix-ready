@@ -81,8 +81,12 @@ func newLooker(request Request) (*looker, error) {
 }
 
 func (l *looker) look(ctx context.Context) (Report, error) {
+	heldBefore := l.walker.Held()
 	walked, err := l.walker.Walk(ctx)
-	if err != nil {
+	switch {
+	case err != nil && l.walker.Held() > heldBefore:
+		return Report{}, cutOffAfterFinding{err}
+	case err != nil:
 		return Report{}, err
 	}
 	var report Report
