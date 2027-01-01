@@ -87,7 +87,7 @@ func newLooker(request Request) (*looker, error) {
 	for _, path := range mayBeMissing {
 		onPurpose[path.BaseName()] = true
 	}
-	return &looker{dir, closure.NewWalker(client, request.Caches, paths, request.OutputsOnly), request.Keys, onPurpose}, nil
+	return &looker{dir, closure.NewWalker(client, request.Caches, paths, closure.Options{OutputsOnly: request.OutputsOnly}), request.Keys, onPurpose}, nil
 }
 
 func (l *looker) look(ctx context.Context) (Report, error) {

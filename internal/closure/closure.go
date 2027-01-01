@@ -17,22 +17,31 @@ import (
 
 // Walker remembers the paths that Nix would take from a cache, so a later Walk asks only for the rest.
 type Walker struct {
-	client      *cache.Client
-	addresses   []string
-	outputsOnly bool
+	client    *cache.Client
+	addresses []string
+	options   Options
 	// A cache that no walk could open yet is nil.
 	caches  []*cache.Cache
 	reached map[string]struct{}
 	toAsk   []storepath.Path
 }
 
-// Result lists the paths that Nix would take from no cache. What they reference is unknown
-// until it would.
+type Options struct {
+	// OutputsOnly follows no reference.
+	OutputsOnly bool
+	// NARFiles takes a path only from a cache that would also send its NAR file.
+	NARFiles bool
+}
+
+// Result lists the paths that Nix would take from no cache. What they reference is asked
+// for only once it would.
 type Result struct {
 	// No cache holds these.
 	MissingSoFar []storepath.Path
 	// A cache holds these, but none in a form that Nix would take: a trusted key has to sign them.
 	Untrusted []storepath.Path
+	// Nix would take these from a cache, but no such cache has their NAR file.
+	NoNARFile []storepath.Path
 	// A cache failed for these, and Nix would take them from no other cache.
 	Unknown []Failure
 }
@@ -55,19 +64,19 @@ type found int
 const (
 	nowhere found = iota
 	untrusted
+	withoutNARFile
 	accepted
 )
 
-// NewWalker takes the caches as Nix takes its substituters, and asks one that is given twice
-// once. With outputsOnly it follows no reference.
-func NewWalker(client *cache.Client, addresses []string, roots []storepath.Path, outputsOnly bool) *Walker {
+// NewWalker takes the caches as Nix takes its substituters, and asks one that is given twice once.
+func NewWalker(client *cache.Client, addresses []string, roots []storepath.Path, options Options) *Walker {
 	addresses = withoutRepeats(addresses)
 	walker := &Walker{
-		client:      client,
-		addresses:   addresses,
-		outputsOnly: outputsOnly,
-		caches:      make([]*cache.Cache, len(addresses)),
-		reached:     make(map[string]struct{}),
+		client:    client,
+		addresses: addresses,
+		options:   options,
+		caches:    make([]*cache.Cache, len(addresses)),
+		reached:   make(map[string]struct{}),
 	}
 	walker.reach(roots)
 	return walker
@@ -87,7 +96,7 @@ func (w *Walker) Walk(ctx context.Context) (Result, error) {
 			path := w.toAsk[last]
 			w.toAsk = w.toAsk[:last]
 			asking++
-			go func() { answers <- ask(ctx, path, open, notOpen) }()
+			go func() { answers <- ask(ctx, path, open, notOpen, w.options.NARFiles) }()
 		}
 		if asking == 0 {
 			break
@@ -101,7 +110,9 @@ func (w *Walker) Walk(ctx context.Context) (Result, error) {
 			result.MissingSoFar = append(result.MissingSoFar, answer.path)
 		case answer.found == untrusted:
 			result.Untrusted = append(result.Untrusted, answer.path)
-		case !w.outputsOnly:
+		case answer.found == withoutNARFile:
+			result.NoNARFile = append(result.NoNARFile, answer.path)
+		case !w.options.OutputsOnly:
 			w.reach(answer.references)
 		}
 	}
@@ -111,11 +122,13 @@ func (w *Walker) Walk(ctx context.Context) (Result, error) {
 	}
 	w.toAsk = append(w.toAsk, result.MissingSoFar...)
 	w.toAsk = append(w.toAsk, result.Untrusted...)
+	w.toAsk = append(w.toAsk, result.NoNARFile...)
 	if err := ctx.Err(); err != nil {
 		return Result{}, err
 	}
 	slices.SortFunc(result.MissingSoFar, byBaseName)
 	slices.SortFunc(result.Untrusted, byBaseName)
+	slices.SortFunc(result.NoNARFile, byBaseName)
 	slices.SortFunc(result.Unknown, func(a, b Failure) int { return byBaseName(a.Path, b.Path) })
 	return result, nil
 }
@@ -162,24 +175,34 @@ func (w *Walker) inNixOrder() []*cache.Cache {
 
 // ask stops at the first cache from which Nix would take path, and at an error at which Nix
 // would ask no further cache. Unlike Nix, it counts a cache that is not open as failed.
-func ask(ctx context.Context, path storepath.Path, open []*cache.Cache, notOpen error) answer {
+func ask(ctx context.Context, path storepath.Path, open []*cache.Cache, notOpen error, narFiles bool) answer {
 	failures := []error{notOpen}
 	furthest := nowhere
+	var references []storepath.Path
 	for _, opened := range open {
 		info, held, err := opened.Lookup(ctx, path)
-		taken := false
+		taken, sent := false, !narFiles
 		if err == nil && held {
 			taken, err = opened.Accepts(info)
 		}
+		if err == nil && taken {
+			// Nix fetches what a narinfo references before it asks that cache for the NAR file.
+			references = append(references, info.References...)
+			if narFiles {
+				sent, err = opened.HasNAR(ctx, info)
+			}
+		}
 		switch {
-		case trust.StopsNix(err):
+		case trust.StopsNix(err), cache.AbortsNix(err):
 			return answer{path: path, failure: errors.Join(append(failures, err)...)}
 		case err != nil:
 			failures = append(failures, err)
+		case taken && sent:
+			return answer{path: path, found: accepted, references: references}
 		case taken:
-			return answer{path: path, found: accepted, references: info.References}
+			furthest = withoutNARFile
 		case held:
-			furthest = untrusted
+			furthest = max(furthest, untrusted)
 		}
 	}
 	return answer{path: path, found: furthest, failure: errors.Join(failures...)}
