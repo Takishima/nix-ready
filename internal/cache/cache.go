@@ -51,9 +51,11 @@ type Client struct {
 }
 
 type Cache struct {
-	client   *Client
-	address  string
-	fetch    fetcher
+	client  *Client
+	address string
+	fetch   fetcher
+	// probeNAR takes the URL of a narinfo, and says whether the cache would send that file.
+	probeNAR fetcher
 	priority int
 	trusted  bool
 }
@@ -130,8 +132,10 @@ func (c *Client) Open(ctx context.Context, address string) (*Cache, error) {
 		return nil, lastingf("%s: %w", cache.address, err)
 	case (location.Scheme == "http" || location.Scheme == "https") && location.Hostname() != "":
 		cache.fetch = c.skippedAfterAFailure(cache.address, c.overHTTP(location))
+		cache.probeNAR = c.narOverHTTP(cache.address, location)
 	case location.Scheme == "file" && location.Host == "" && filepath.IsAbs(location.Path):
 		cache.fetch = fromFolder(location.Path)
+		cache.probeNAR = narInFolder(location.Path)
 	default:
 		return nil, lastingf("%s is not the address of a cache: it starts with none of http://host, https://host and file:///", cache.address)
 	}
@@ -226,17 +230,28 @@ func (c *Cache) Accepts(info narinfo.Info) (bool, error) {
 }
 
 func (c *Cache) read(ctx context.Context, file string) ([]byte, answer, error) {
+	release, err := c.client.slot(ctx)
+	if err != nil {
+		return nil, 0, fmt.Errorf("%s in %s: %w", file, c.address, err)
+	}
+	defer release()
+	return c.fetch(ctx, file)
+}
+
+// slot waits for one of the requests that the client makes at a time.
+func (c *Client) slot(ctx context.Context) (release func(), err error) {
 	select {
-	case c.client.slots <- struct{}{}:
-		defer func() { <-c.client.slots }()
+	case c.slots <- struct{}{}:
 	case <-ctx.Done():
+		return nil, ctx.Err()
 	}
 	// With a free slot the select may take it although the context is cancelled, and a
 	// read from a folder asks no context.
 	if err := ctx.Err(); err != nil {
-		return nil, 0, fmt.Errorf("%s in %s: %w", file, c.address, err)
+		<-c.slots
+		return nil, err
 	}
-	return c.fetch(ctx, file)
+	return func() { <-c.slots }, nil
 }
 
 // skippedAfterAFailure gives up on a cache for a while once a request to it has failed, as Nix does from 2.36 on:
