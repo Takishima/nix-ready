@@ -443,6 +443,39 @@ func TestWalkStopsWhenCancelled(t *testing.T) {
 	})
 }
 
+func TestHeldCountsWhatEveryWalkFoundAlsoOneThatWasCutOff(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	fake := newFakeCache(t)
+	fake.hold(app, lib)
+	fake.before = func(r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, narinfoFile(glibc)) {
+			cancel()
+			<-r.Context().Done()
+		}
+	}
+	walker := newWalker(t, false, []string{app, zlib}, fake)
+	wantHeld := func(want int) {
+		t.Helper()
+		if held := walker.Held(); held != want {
+			t.Errorf("Held() = %d, want %d", held, want)
+		}
+	}
+
+	wantHeld(0)
+	walk(t, walker, []string{lib, zlib}, nil)
+	wantHeld(1)
+
+	fake.hold(lib, glibc)
+	if _, err := walker.Walk(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Walk gave the error %v", err)
+	}
+	wantHeld(2)
+
+	fake.set(func() { fake.before = nil })
+	walk(t, walker, []string{glibc, zlib}, nil)
+	wantHeld(2)
+}
+
 func TestTheLimitOnParallelRequestsHoldsAcrossCaches(t *testing.T) {
 	const (
 		lookups    = 2 * 3 * cache.MaxParallelRequests

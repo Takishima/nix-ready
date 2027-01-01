@@ -102,6 +102,11 @@ func (w *Walker) Walk(ctx context.Context) (Result, error) {
 	return result, nil
 }
 
+// Held counts the paths that the walks have found in a cache, also a walk that its context cut off.
+func (w *Walker) Held() int {
+	return len(w.reached) - len(w.toAsk)
+}
+
 // reach queues each path that no walk has reached before, so every path is asked for once.
 func (w *Walker) reach(paths []storepath.Path) {
 	for _, path := range paths {
