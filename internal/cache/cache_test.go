@@ -1076,6 +1076,19 @@ type hosts struct {
 }
 
 func (h *hosts) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	// A request in clear for one of these moves to HTTPS: to the same file, or to another.
+	moves := map[string]string{
+		"/to-https":        "https://example.com/to-https",
+		"/to-a-port":       "https://EXAMPLE.com:443/to-a-port",
+		"/to-a+plus":       "https://example.com/to-a+plus",
+		"/to-a/slash":      "https://example.com/to-a/slash",
+		"/to-a-query":      "https://example.com/to-a-query?other",
+		"/to-another-file": "https://example.com/another-file",
+	}
+	if to, moved := moves[r.URL.Path]; moved && r.TLS == nil {
+		http.Redirect(w, r, to, http.StatusMovedPermanently)
+		return
+	}
 	switch r.URL.Path {
 	case "/" + cacheInfoFile:
 		io.WriteString(w, storeDirLine)

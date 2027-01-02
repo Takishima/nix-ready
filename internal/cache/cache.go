@@ -267,8 +267,9 @@ func (c *Client) skippedAfterAFailure(address string, fetch fetcher) fetcher {
 		}
 		skip.mu.Unlock()
 		content, answer, err := fetch(ctx, file)
-		// A caller that stopped the request has learned nothing about the cache.
-		if err != nil && ctx.Err() == nil {
+		// A caller that stopped the request has learned nothing about the cache, and neither has
+		// one that held a login back: Nix gives up on no cache for the refusal of a file.
+		if err != nil && ctx.Err() == nil && !errors.Is(err, errLoginWithheld) {
 			skip.mu.Lock()
 			defer skip.mu.Unlock()
 			lasts := skipAfterFailure

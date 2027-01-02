@@ -451,7 +451,9 @@ func TestHasNAROpensNoFileOfThisMachineForACacheOverHTTP(t *testing.T) {
 	}
 }
 
-// No signature covers the URL of a narinfo, so it takes no login out of HTTPS.
+// No signature covers the URL of a narinfo, so it takes no login out of HTTPS. A refusal without
+// that login is an error that a later look may not get, and the cache is asked on.
+// The login counts as sent once the host has moved the same file to HTTPS.
 func TestANARFileOverHTTPGetsNoLoginOfACacheOverHTTPS(t *testing.T) {
 	tests := []struct {
 		url, seen string
@@ -463,25 +465,36 @@ func TestANARFileOverHTTPGetsNoLoginOfACacheOverHTTPS(t *testing.T) {
 		{url: "https://example.com/nar/secure", seen: "example.com/nar/secure login=alice:one referer="},
 		{url: "http://example.com/nar/clear", seen: "example.com/nar/clear login=: referer=", failure: errLoginWithheld},
 		{url: "http:/nar/clear-too", seen: "example.com/nar/clear-too login=: referer=", failure: errLoginWithheld},
+		{url: "http://example.com/signed", seen: "second.example/moved login=: referer=", failure: errLoginWithheld},
+		{url: "http://example.com/to-https", seen: "example.com/to-https login=alice:one referer="},
+		{url: "http://example.com/to-a-port", seen: "EXAMPLE.com:443/to-a-port login=alice:one referer="},
+		{url: "http://example.com/to-a+plus", seen: "example.com/to-a+plus login=alice:one referer="},
+		{url: "http://example.com/to-a%2Fslash", seen: "example.com/to-a/slash login=alice:one referer=", failure: errLoginWithheld},
+		{url: "http://example.com/to-a-query", seen: "example.com/to-a-query login=alice:one referer=", failure: errLoginWithheld},
+		{url: "http://example.com/to-another-file", seen: "example.com/another-file login=alice:one referer=", failure: errLoginWithheld},
 		{url: "http://sub.first.example/nar/no-login", seen: "sub.first.example/nar/no-login login=: referer="},
 	}
+	handler := &hosts{holds: "/nar/held"}
+	plain, secure := httptest.NewServer(handler), httptest.NewTLSServer(handler)
+	t.Cleanup(plain.Close)
+	t.Cleanup(secure.Close)
+	folder := t.TempDir()
+	writeFile(t, folder, "netrc", "machine example.com login alice password one\n")
+	client, delays := clientWithoutWaits(filepath.Join(folder, "netrc"))
+	reach(client, plain, secure)
+	cache := open(t, client, "https://example.com")
+
+	var want []string
 	for _, tt := range tests {
-		t.Run(tt.url, func(t *testing.T) {
-			handler := &hosts{holds: "/nar/held"}
-			plain, secure := httptest.NewServer(handler), httptest.NewTLSServer(handler)
-			t.Cleanup(plain.Close)
-			t.Cleanup(secure.Close)
-			folder := t.TempDir()
-			writeFile(t, folder, "netrc", "machine example.com login alice password one\n")
-			client, _ := clientWithoutWaits(filepath.Join(folder, "netrc"))
-			reach(client, plain, secure)
+		has, err := cache.HasNAR(t.Context(), named(t, tt.url))
+		if has != tt.has || !errors.Is(err, tt.failure) || WillNotPass(err) {
+			t.Errorf("for %s, HasNAR gave %v and the error %v, want %v and %v, which may pass", tt.url, has, err, tt.has, tt.failure)
+		}
+		want = append(want, tt.seen)
+	}
 
-			has, err := open(t, client, "https://example.com").HasNAR(t.Context(), named(t, tt.url))
-
-			if want := []string{tt.seen}; has != tt.has || !errors.Is(err, tt.failure) || !slices.Equal(handler.seen, want) {
-				t.Errorf("HasNAR gave %v and the error %v, and the host got %q, want %q", has, err, handler.seen, want)
-			}
-		})
+	if !slices.Equal(handler.seen, want) || len(*delays) != 0 {
+		t.Errorf("the hosts got %q after %d delays, want %q after none", handler.seen, len(*delays), want)
 	}
 }
 
@@ -490,11 +503,12 @@ func TestOnlyARefusalCountsAsTheAnswerToAHeldBackLogin(t *testing.T) {
 		status            int
 		refused, answered bool
 	}{
-		{status: http.StatusUnauthorized, refused: true},
 		{status: http.StatusForbidden, refused: true},
 		{status: http.StatusNotFound, refused: true},
 		{status: http.StatusGone, refused: true},
 		{status: http.StatusRequestedRangeNotSatisfiable, answered: true},
+		// Never a miss: each stays the error that it is with a login.
+		{status: http.StatusUnauthorized},
 		{status: http.StatusTooManyRequests},
 		{status: http.StatusServiceUnavailable},
 	}
@@ -511,7 +525,9 @@ func TestOnlyARefusalCountsAsTheAnswerToAHeldBackLogin(t *testing.T) {
 
 			has, err := open(t, client, "https://example.com").HasNAR(t.Context(), named(t, "http://example.com/nar/clear"))
 
-			if has || errors.Is(err, errLoginWithheld) != tt.refused || (err == nil) != tt.answered {
+			var status httpStatus
+			if has || errors.Is(err, errLoginWithheld) != tt.refused || (err == nil) != tt.answered ||
+				errors.As(err, &status) == (tt.refused || tt.answered) {
 				t.Errorf("HasNAR gave %v and the error %v", has, err)
 			}
 		})

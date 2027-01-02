@@ -30,14 +30,15 @@ const (
 	maxIdleConnections = 100
 )
 
-// refusals are the statuses that can stand for a login that is missing.
-var refusals = []int{http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusGone}
+// refusals are the statuses that count as a miss and can stand for a login that is missing.
+var refusals = []int{http.StatusForbidden, http.StatusNotFound, http.StatusGone}
 
 var (
 	errTooManyRedirects  = lastingf("stopped after %d redirects", maxRedirects)
 	errBadRedirect       = lastingf("a redirect to an address that is not an http or https URL")
 	errRedirectWithLogin = lastingf("a redirect to an address with a login is not followed")
-	errLoginWithheld     = lastingf("refused without the login of the netrc file, which is not sent in clear after HTTPS")
+	// It may pass: a host that needs no login sends the file once it is there.
+	errLoginWithheld = errors.New("refused without a login of the netrc file, which is not sent in clear after HTTPS")
 )
 
 // transient is a failure that may pass.
@@ -192,7 +193,8 @@ func hasFirstByte(response *http.Response, about func(error) error) ([]byte, ans
 // follow asks the transport for each address itself: Go's client quotes a Location that it
 // cannot parse in its error and sends the last address on as Referer, signature and all.
 func (c *Client) follow(ctx context.Context, asked request) (*http.Response, error) {
-	address, overHTTPS := asked.address, asked.cache.Scheme == "https"
+	// held names each file, by host name and path as Nix writes it, whose login was held back and not sent since.
+	address, overHTTPS, held := asked.address, asked.cache.Scheme == "https", map[string]bool{}
 	for redirects := 0; ; redirects++ {
 		request, err := http.NewRequestWithContext(ctx, http.MethodGet, address.String(), nil)
 		if err != nil {
@@ -206,7 +208,17 @@ func (c *Client) follow(ctx context.Context, asked request) (*http.Response, err
 			request.Header.Set("Range", "bytes=0-0")
 		}
 		overHTTPS = overHTTPS || address.Scheme == "https"
-		withheld := c.authorize(request, overHTTPS)
+		// A host that moves the request to HTTPS gets the login there, as it does from Nix.
+		written, err := withPathInNixForm(address)
+		if err != nil {
+			return nil, errBadRedirect
+		}
+		file := strings.ToLower(address.Hostname()) + written.EscapedPath() + "?" + address.RawQuery
+		if c.authorize(request, overHTTPS) {
+			held[file] = true
+		} else {
+			delete(held, file)
+		}
 		response, err := c.ask(request)
 		if err != nil {
 			if redirects > 0 {
@@ -217,8 +229,8 @@ func (c *Client) follow(ctx context.Context, asked request) (*http.Response, err
 		// curl follows the Location of any status from 300 to 399.
 		location := response.Header.Get("Location")
 		if response.StatusCode/100 != 3 || location == "" {
-			// Nix sends that login, so a refusal without it does not say what Nix would get.
-			if withheld && slices.Contains(refusals, response.StatusCode) {
+			// Nix sends each login on the way, so a refusal without one does not say what Nix would get.
+			if len(held) > 0 && slices.Contains(refusals, response.StatusCode) {
 				response.Body.Close()
 				return nil, errLoginWithheld
 			}
@@ -291,8 +303,8 @@ func mayPassLater(status int) bool {
 // Like Nix, a lookup does not try a timeout again, although a later lookup may get an answer.
 // Unlike Nix, it does not try a proxy variable again that it cannot use.
 func transientUnlessFinal(err error) error {
-	outOfTime := []error{context.Canceled, context.DeadlineExceeded, errTimedOut}
-	if WillNotPass(err) || slices.ContainsFunc(outOfTime, func(target error) bool { return errors.Is(err, target) }) {
+	notAgainNow := []error{context.Canceled, context.DeadlineExceeded, errTimedOut, errLoginWithheld}
+	if WillNotPass(err) || slices.ContainsFunc(notAgainNow, func(target error) bool { return errors.Is(err, target) }) {
 		return err
 	}
 	return transient{error: err}
