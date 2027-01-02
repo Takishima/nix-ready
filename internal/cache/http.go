@@ -30,10 +30,14 @@ const (
 	maxIdleConnections = 100
 )
 
+// refusals are the statuses that can stand for a login that is missing.
+var refusals = []int{http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusGone}
+
 var (
 	errTooManyRedirects  = lastingf("stopped after %d redirects", maxRedirects)
 	errBadRedirect       = lastingf("a redirect to an address that is not an http or https URL")
 	errRedirectWithLogin = lastingf("a redirect to an address with a login is not followed")
+	errLoginWithheld     = lastingf("refused without the login of the netrc file, which is not sent in clear after HTTPS")
 )
 
 // transient is a failure that may pass.
@@ -202,7 +206,7 @@ func (c *Client) follow(ctx context.Context, asked request) (*http.Response, err
 			request.Header.Set("Range", "bytes=0-0")
 		}
 		overHTTPS = overHTTPS || address.Scheme == "https"
-		c.authorize(request, overHTTPS)
+		withheld := c.authorize(request, overHTTPS)
 		response, err := c.ask(request)
 		if err != nil {
 			if redirects > 0 {
@@ -213,6 +217,11 @@ func (c *Client) follow(ctx context.Context, asked request) (*http.Response, err
 		// curl follows the Location of any status from 300 to 399.
 		location := response.Header.Get("Location")
 		if response.StatusCode/100 != 3 || location == "" {
+			// Nix sends that login, so a refusal without it does not say what Nix would get.
+			if withheld && slices.Contains(refusals, response.StatusCode) {
+				response.Body.Close()
+				return nil, errLoginWithheld
+			}
 			return response, nil
 		}
 		response.Body.Close()
@@ -253,15 +262,18 @@ func (c *Client) ask(request *http.Request) (*http.Response, error) {
 	return nil, &url.Error{Op: "through the proxy", URL: through.Host + through.Path, Err: inOwnWords(err)}
 }
 
-// authorize gives a request the login of its own host, as curl does, also after a redirect.
-// Unlike curl, it sends none in clear once the cache or an address on the way was asked over HTTPS.
-func (c *Client) authorize(request *http.Request, overHTTPS bool) {
-	if overHTTPS && request.URL.Scheme != "https" {
-		return
-	}
-	if login, password, found := findLogin(c.credentials, request.URL.Hostname()); found {
+// authorize gives a request the login of its own host, as curl does, also after a redirect. Unlike curl,
+// it holds one back that would go in clear once the cache or an address on the way was asked over HTTPS.
+func (c *Client) authorize(request *http.Request, overHTTPS bool) (withheld bool) {
+	login, password, found := findLogin(c.credentials, request.URL.Hostname())
+	switch {
+	case !found:
+	case overHTTPS && request.URL.Scheme != "https":
+		return true
+	default:
 		request.SetBasicAuth(login, password)
 	}
+	return false
 }
 
 // mayPassLater agrees with classifyError in Nix's filetransfer.cc from 400 up. Below that,
