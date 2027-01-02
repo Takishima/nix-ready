@@ -1069,12 +1069,17 @@ func TestAnHTTPSCacheIsAskedOverHTTP2(t *testing.T) {
 // hosts answers for every host of a redirect test: it sends a request for the narinfo on to
 // target, a request for /signed on to second.example, and records what else arrives.
 type hosts struct {
-	target string
-	mu     sync.Mutex
-	seen   []string
+	target, holds string
+	status        int
+	mu            sync.Mutex
+	seen          []string
 }
 
 func (h *hosts) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/to-https" && r.TLS == nil {
+		http.Redirect(w, r, "https://"+r.Host+r.URL.Path, http.StatusMovedPermanently)
+		return
+	}
 	switch r.URL.Path {
 	case "/" + cacheInfoFile:
 		io.WriteString(w, storeDirLine)
@@ -1088,7 +1093,14 @@ func (h *hosts) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.mu.Lock()
 		h.seen = append(h.seen, fmt.Sprintf("%s%s login=%s:%s referer=%s", r.Host, r.URL.Path, login, password, r.Referer()))
 		h.mu.Unlock()
-		http.NotFound(w, r)
+		switch {
+		case r.URL.Path == h.holds:
+			io.WriteString(w, "held")
+		case h.status != 0:
+			w.WriteHeader(h.status)
+		default:
+			http.NotFound(w, r)
+		}
 	}
 }
 
@@ -1140,11 +1152,15 @@ func TestLookupAfterARedirect(t *testing.T) {
 		},
 		{
 			name: "no login in clear after https", cache: "https://example.com", target: "http://example.com/moved",
-			seen: []string{"example.com/moved login=: referer="},
+			seen: []string{"example.com/moved login=: referer="}, failure: errLoginWithheld,
 		},
 		{
 			name: "no login in clear after a redirect through https", cache: "http://first.example", target: "https://example.com/signed",
-			seen: []string{"second.example/moved login=: referer="},
+			seen: []string{"second.example/moved login=: referer="}, failure: errLoginWithheld,
+		},
+		{
+			name: "a host without a login, in clear after https", cache: "https://example.com", target: "http://sub.first.example/moved",
+			seen: []string{"sub.first.example/moved login=: referer="},
 		},
 		{
 			name: "no Referer with a signature", cache: "http://first.example", target: "/signed?X-Amz-Signature=s1gnature",

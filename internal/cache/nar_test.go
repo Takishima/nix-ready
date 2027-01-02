@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -450,30 +451,81 @@ func TestHasNAROpensNoFileOfThisMachineForACacheOverHTTP(t *testing.T) {
 	}
 }
 
-// No signature covers the URL of a narinfo, so it takes no login out of HTTPS.
+// No signature covers the URL of a narinfo, so it takes no login out of HTTPS. A refusal without
+// that login is an error that a later look may not get, and the cache is asked on.
+// It stays an error where the host moves the request to HTTPS and gets the login there.
 func TestANARFileOverHTTPGetsNoLoginOfACacheOverHTTPS(t *testing.T) {
-	handler := &hosts{}
+	tests := []struct {
+		url, seen string
+		has       bool
+		failure   error
+	}{
+		{url: "http://example.com/nar/held", seen: "example.com/nar/held login=: referer=", has: true},
+		{url: "nar/below", seen: "example.com/nar/below login=alice:one referer="},
+		{url: "https://example.com/nar/secure", seen: "example.com/nar/secure login=alice:one referer="},
+		{url: "http://example.com/nar/clear", seen: "example.com/nar/clear login=: referer=", failure: errLoginWithheld},
+		{url: "http:/nar/clear-too", seen: "example.com/nar/clear-too login=: referer=", failure: errLoginWithheld},
+		{url: "http://example.com/signed", seen: "second.example/moved login=: referer=", failure: errLoginWithheld},
+		{url: "http://example.com/to-https", seen: "example.com/to-https login=alice:one referer=", failure: errLoginWithheld},
+		{url: "http://sub.first.example/nar/no-login", seen: "sub.first.example/nar/no-login login=: referer="},
+	}
+	handler := &hosts{holds: "/nar/held"}
 	plain, secure := httptest.NewServer(handler), httptest.NewTLSServer(handler)
 	t.Cleanup(plain.Close)
 	t.Cleanup(secure.Close)
 	folder := t.TempDir()
 	writeFile(t, folder, "netrc", "machine example.com login alice password one\n")
-	client, _ := clientWithoutWaits(filepath.Join(folder, "netrc"))
+	client, delays := clientWithoutWaits(filepath.Join(folder, "netrc"))
 	reach(client, plain, secure)
 	cache := open(t, client, "https://example.com")
 
-	for _, url := range []string{"nar/below", "https://example.com/nar/secure", "http://example.com/nar/clear", "http:/nar/clear-too"} {
-		if has, err := cache.HasNAR(t.Context(), named(t, url)); has || err != nil {
-			t.Errorf("for %s, HasNAR gave %v and the error %v", url, has, err)
+	var want []string
+	for _, tt := range tests {
+		has, err := cache.HasNAR(t.Context(), named(t, tt.url))
+		if has != tt.has || !errors.Is(err, tt.failure) || WillNotPass(err) {
+			t.Errorf("for %s, HasNAR gave %v and the error %v, want %v and %v, which may pass", tt.url, has, err, tt.has, tt.failure)
 		}
+		want = append(want, tt.seen)
 	}
 
-	want := []string{
-		"example.com/nar/below login=alice:one referer=", "example.com/nar/secure login=alice:one referer=",
-		"example.com/nar/clear login=: referer=", "example.com/nar/clear-too login=: referer=",
+	if !slices.Equal(handler.seen, want) || len(*delays) != 0 {
+		t.Errorf("the hosts got %q after %d delays, want %q after none", handler.seen, len(*delays), want)
 	}
-	if !slices.Equal(handler.seen, want) {
-		t.Errorf("the host got %q, want %q", handler.seen, want)
+}
+
+func TestOnlyARefusalCountsAsTheAnswerToAHeldBackLogin(t *testing.T) {
+	tests := []struct {
+		status            int
+		refused, answered bool
+	}{
+		{status: http.StatusForbidden, refused: true},
+		{status: http.StatusNotFound, refused: true},
+		{status: http.StatusGone, refused: true},
+		{status: http.StatusRequestedRangeNotSatisfiable, answered: true},
+		// Never a miss: each stays the error that it is with a login.
+		{status: http.StatusUnauthorized},
+		{status: http.StatusTooManyRequests},
+		{status: http.StatusServiceUnavailable},
+	}
+	for _, tt := range tests {
+		t.Run(strconv.Itoa(tt.status), func(t *testing.T) {
+			handler := &hosts{status: tt.status}
+			plain, secure := httptest.NewServer(handler), httptest.NewTLSServer(handler)
+			t.Cleanup(plain.Close)
+			t.Cleanup(secure.Close)
+			folder := t.TempDir()
+			writeFile(t, folder, "netrc", "machine example.com login alice password one\n")
+			client, _ := clientWithoutWaits(filepath.Join(folder, "netrc"))
+			reach(client, plain, secure)
+
+			has, err := open(t, client, "https://example.com").HasNAR(t.Context(), named(t, "http://example.com/nar/clear"))
+
+			var status httpStatus
+			if has || errors.Is(err, errLoginWithheld) != tt.refused || (err == nil) != tt.answered ||
+				errors.As(err, &status) == (tt.refused || tt.answered) {
+				t.Errorf("HasNAR gave %v and the error %v", has, err)
+			}
+		})
 	}
 }
 
@@ -489,7 +541,7 @@ func TestARedirectOfANARFileOutOfHTTPSGetsNoLogin(t *testing.T) {
 
 	has, err := open(t, client, "http://first.example").HasNAR(t.Context(), named(t, "https://example.com/signed"))
 
-	if want := []string{"second.example/moved login=: referer="}; has || err != nil || !slices.Equal(handler.seen, want) {
+	if want := []string{"second.example/moved login=: referer="}; has || !errors.Is(err, errLoginWithheld) || !slices.Equal(handler.seen, want) {
 		t.Errorf("HasNAR gave %v and the error %v, and the host after the redirect got %q, want %q", has, err, handler.seen, want)
 	}
 }
