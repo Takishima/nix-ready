@@ -57,6 +57,15 @@
         connect = inspect.getsource(machine.connect)
         assert "range(20)" in connect and "select(timeout=30)" in connect, connect
 
+    with subtest("the VM waits for its console without a limit of its own"):
+        requires = machine.succeed("systemctl show --property Requires --value backdoor.service")
+        devices = [unit for unit in requires.split() if unit.endswith(".device")]
+        assert devices, requires
+        for device in devices:
+            show = f"systemctl show --property JobRunningTimeoutUSec --value {device}"
+            limit = machine.succeed(show).strip()
+            assert limit == "infinity", f"{device}: {limit}"
+
     with subtest("a job builds"):
         job = machine.succeed("nix-build ${jobs} -A hello --no-out-link").strip()
         hello = machine.succeed(f"cat {job}")
