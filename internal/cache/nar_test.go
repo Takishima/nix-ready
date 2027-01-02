@@ -453,7 +453,7 @@ func TestHasNAROpensNoFileOfThisMachineForACacheOverHTTP(t *testing.T) {
 
 // No signature covers the URL of a narinfo, so it takes no login out of HTTPS. A refusal without
 // that login is an error that a later look may not get, and the cache is asked on.
-// The login counts as sent once the host has moved the same file to HTTPS.
+// It stays an error where the host moves the request to HTTPS and gets the login there.
 func TestANARFileOverHTTPGetsNoLoginOfACacheOverHTTPS(t *testing.T) {
 	tests := []struct {
 		url, seen string
@@ -466,12 +466,7 @@ func TestANARFileOverHTTPGetsNoLoginOfACacheOverHTTPS(t *testing.T) {
 		{url: "http://example.com/nar/clear", seen: "example.com/nar/clear login=: referer=", failure: errLoginWithheld},
 		{url: "http:/nar/clear-too", seen: "example.com/nar/clear-too login=: referer=", failure: errLoginWithheld},
 		{url: "http://example.com/signed", seen: "second.example/moved login=: referer=", failure: errLoginWithheld},
-		{url: "http://example.com/to-https", seen: "example.com/to-https login=alice:one referer="},
-		{url: "http://example.com/to-a-port", seen: "EXAMPLE.com:443/to-a-port login=alice:one referer="},
-		{url: "http://example.com/to-a+plus", seen: "example.com/to-a+plus login=alice:one referer="},
-		{url: "http://example.com/to-a%2Fslash", seen: "example.com/to-a/slash login=alice:one referer=", failure: errLoginWithheld},
-		{url: "http://example.com/to-a-query", seen: "example.com/to-a-query login=alice:one referer=", failure: errLoginWithheld},
-		{url: "http://example.com/to-another-file", seen: "example.com/another-file login=alice:one referer=", failure: errLoginWithheld},
+		{url: "http://example.com/to-https", seen: "example.com/to-https login=alice:one referer=", failure: errLoginWithheld},
 		{url: "http://sub.first.example/nar/no-login", seen: "sub.first.example/nar/no-login login=: referer="},
 	}
 	handler := &hosts{holds: "/nar/held"}

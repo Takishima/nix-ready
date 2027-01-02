@@ -193,8 +193,7 @@ func hasFirstByte(response *http.Response, about func(error) error) ([]byte, ans
 // follow asks the transport for each address itself: Go's client quotes a Location that it
 // cannot parse in its error and sends the last address on as Referer, signature and all.
 func (c *Client) follow(ctx context.Context, asked request) (*http.Response, error) {
-	// held names each file, by host name and path as Nix writes it, whose login was held back and not sent since.
-	address, overHTTPS, held := asked.address, asked.cache.Scheme == "https", map[string]bool{}
+	address, overHTTPS, withheld := asked.address, asked.cache.Scheme == "https", false
 	for redirects := 0; ; redirects++ {
 		request, err := http.NewRequestWithContext(ctx, http.MethodGet, address.String(), nil)
 		if err != nil {
@@ -208,17 +207,7 @@ func (c *Client) follow(ctx context.Context, asked request) (*http.Response, err
 			request.Header.Set("Range", "bytes=0-0")
 		}
 		overHTTPS = overHTTPS || address.Scheme == "https"
-		// A host that moves the request to HTTPS gets the login there, as it does from Nix.
-		written, err := withPathInNixForm(address)
-		if err != nil {
-			return nil, errBadRedirect
-		}
-		file := strings.ToLower(address.Hostname()) + written.EscapedPath() + "?" + address.RawQuery
-		if c.authorize(request, overHTTPS) {
-			held[file] = true
-		} else {
-			delete(held, file)
-		}
+		withheld = c.authorize(request, overHTTPS) || withheld
 		response, err := c.ask(request)
 		if err != nil {
 			if redirects > 0 {
@@ -229,8 +218,8 @@ func (c *Client) follow(ctx context.Context, asked request) (*http.Response, err
 		// curl follows the Location of any status from 300 to 399.
 		location := response.Header.Get("Location")
 		if response.StatusCode/100 != 3 || location == "" {
-			// Nix sends each login on the way, so a refusal without one does not say what Nix would get.
-			if len(held) > 0 && slices.Contains(refusals, response.StatusCode) {
+			// Nix sends each login on the way, so a refusal after one was held back does not say what Nix would get.
+			if withheld && slices.Contains(refusals, response.StatusCode) {
 				response.Body.Close()
 				return nil, errLoginWithheld
 			}
