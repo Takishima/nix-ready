@@ -56,6 +56,10 @@ let
 
         # Pointer authentication is slow in software.
         virtualisation.qemu.options = lib.mkIf stdenv.hostPlatform.isAarch64 [ "-cpu max,pauth=off" ];
+
+        # nixpkgs lets the VM wait 300 seconds for its console, and then no shell
+        # starts. Without that limit the test driver's wait alone ends a slow boot.
+        systemd.settings.Manager.DefaultDeviceTimeoutSec = lib.mkForce "infinity";
       };
 
       _module.args = {

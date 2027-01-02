@@ -61,6 +61,8 @@ With two CPUs a boot took about 150 seconds on a fast builder there, and more th
 
 With it off, a boot on a slow nixbuild.net builder still took more than 300 seconds. So `default.nix` builds the driver to wait 600 seconds, 20 rounds of 30 where nixpkgs has 10, through an [overlay](https://nixos.org/manual/nixpkgs/unstable/#chap-overlays). [`--replace-fail`](https://nixos.org/manual/nixpkgs/unstable/#fun-substitute-replace-fail) fails that build when nixpkgs changes the line, and `smoke.nix` fails when the driver waits less.
 
+The VM has a limit of its own too. The service behind the driver's shell [requires the VM's two console devices](https://github.com/NixOS/nixpkgs/blob/08188e72276848880a783b2a36619fe3766f3173/nixos/modules/testing/test-instrumentation.nix#L19-L27), and nixpkgs [gives a device 300 seconds to appear](https://github.com/NixOS/nixpkgs/blob/08188e72276848880a783b2a36619fe3766f3173/nixos/modules/testing/test-instrumentation.nix#L75-L83) through [`DefaultDeviceTimeoutSec`](https://www.freedesktop.org/software/systemd/man/latest/systemd-system.conf.html#DefaultDeviceTimeoutSec=). On slow nixbuild.net builders three VMs started that wait about 170 seconds into their boot, gave up 300 seconds later, and started no shell. So `default.nix` sets the limit to `infinity`, which [turns it off](https://www.freedesktop.org/software/systemd/man/latest/systemd.unit.html#JobTimeoutSec=): a VM that still waits for its console ends with the driver's 600 seconds. `smoke.nix` fails when a console device has a limit again.
+
 ## Check before committing
 
 1. On x86_64-linux with `/dev/kvm`: `nix build .#checks.x86_64-linux.vm-<name> -L` passes.
